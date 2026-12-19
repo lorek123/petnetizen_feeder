@@ -44,8 +44,8 @@ async def main() -> None:
 
     try:
         # Read device info (name + firmware version)
-        info = await feeder.get_device_info()
-        print(f"Device: {info.get('device_name', '')!r}  firmware={info.get('device_version', '')!r}")
+        info = await feeder.get_device_info() or {}
+        print(f"Device: {info.get('device_name')!r}  firmware={info.get('device_version')!r}")
 
         # Read schedule (may be empty if not yet parsed from response)
         schedules = await feeder.query_schedule()

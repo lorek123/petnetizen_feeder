@@ -6,15 +6,13 @@ without any cloud account or app pairing. Used by the
 
 ## Supported devices
 
-| BLE name prefix | Device type | Notes |
+| BLE name prefix | Kind | Status |
 |---|---|---|
-| `Du-F*`, `Du-W*` | Standard feeder / water dispenser | All Du- prefix feeders |
-| `DU-F14B` | F14B | V2 protocol variant |
-| `DU-CP01B` | CP01B | Interactive ball feeder |
-| `Du-TC02` | TC02 | Laser cat teaser |
-| `JK-*` | JK feeder | Different service UUID |
-| `ALI-*` | ALI feeder | Different service UUID |
-| `PET-*`, `FEED-*` | Standard feeder | |
+| `Du-W10B`, `Du-W11B`, `Du-W12B`, `Du-W15B`, `Du-F03B`, `Du-F06`, `Du-F08B`, `Du-F09B`, `Du-F16B` | Feeder | Supported (tested on a Du-W11B) |
+| `DU-PD01` | Treat dispenser | Feeding and schedule as a feeder; the treat-training commands are not implemented |
+| `Du-TC02` | Laser cat teaser (toy) | Toy settings (untested on hardware) |
+| `DU-F14B`, `DU-CP01B` | Feeder, ball toy | **Not supported**: they use another frame format and command table; `connect()` raises `FeederUnsupportedError` |
+| `JK*`, `ALI*` | Feeder | Different service UUIDs (untested) |
 
 ## Installation
 
@@ -64,73 +62,103 @@ async def main():
     feeder = FeederDevice(address, device_type=device_type)
     await feeder.connect()
     info = await feeder.get_device_info()
-    print(info)  # {"device_name": "...", "device_version": "..."}
+    print(info)  # {"device_name": "...", "device_version": "..."}, or None if no answer
     await feeder.disconnect()
 ```
 
-`device_type` values: `"standard"`, `"jk"`, `"ali"`, `"f14b"`, `"cp01b"`, `"tc02"`.
+`device_type` values: `"standard"`, `"jk"`, `"ali"`, `"tc02"` (`"f14b"` and `"cp01b"` are refused).
+Use `detect_device_type(advertised_name)` when you only have the name.
 
 ## API reference
+
+**Conventions.** Getters return `None` for anything the feeder did not report, never a guessed
+default (an unanswered schedule query is `None`, not `[]`). Setters raise `FeederError` (a
+`RuntimeError`) when the command could not be sent: `FeederNotConnectedError` without a link,
+`FeederWriteError` when the write failed. They return `False` only when the feeder answered
+that it refused the change, and validate their arguments (`ValueError`) before sending.
+Logging is at DEBUG level apart from real problems; `last_error` says why a connection failed.
 
 ### `discover_feeders(timeout=10.0)`
 
 BLE scan returning `[(address, name, device_type)]`. Recognises devices by name prefix
-(`Du`, `JK`, `ALI`, `PET`, `FEED`, `TC`) — same logic as the Android app.
+(`Du-`/`DU-`, `JK`, `ALI`).
 
-### `FeederDevice(address, verification_code="00000000", device_type=None)`
+### `FeederDevice(address, verification_code="00000000", device_type=None, connection_factory=None, clock=None)`
 
-Main device controller. `device_type` is auto-detected from the BLE name when using
-`discover_feeders()`; pass it explicitly if you have the address only.
+Main device controller.
+
+- `device_type`: see above; defaults to `"standard"`.
+- `connection_factory`: async callable returning a connected `BleakClient` (Home Assistant
+  passes one built on `establish_connection`); reconnects use it instead of a raw client.
+- `clock`: callable returning local time for the feeder clock (default `datetime.now`).
 
 #### Connection
 
-| Method | Returns | Notes |
+| Member | Returns | Notes |
 |---|---|---|
-| `connect()` | `bool` | Up to 3 attempts; returns only once the link has stayed up for ~1 s |
+| `connect(ble_client=None)` | `bool` | Up to 3 attempts; returns only once the link has stayed up for ~1 s |
+| `reconnect(ble_client=None)` | `bool` | One attempt, e.g. with a fresh client |
 | `disconnect()` | — | |
-| `ensure_connected()` | `bool` | Reconnects if dropped (up to 3 attempts, one WARNING if all fail) |
-| `is_connected` | `bool` | Property |
-| `disconnected_callback` | — | Pass to `establish_connection(..., disconnected_callback=...)` when supplying a `connection_factory`, so link drops are logged with their exact time |
+| `ensure_connected()` | `bool` | Reconnects if dropped (up to 3 attempts) |
+| `is_connected`, `connected_at`, `device_type` | | Properties |
+| `last_error` | `str \| None` | Why the last connection attempt failed |
+| `verification_rejected` | `bool` | The feeder refused the verification code |
+| `disconnected_callback` | — | Pass to `establish_connection(..., disconnected_callback=...)` so link drops are logged with their exact time |
 
 **Connection behaviour (Du-W11B, fw 110):** session setup enables notifications, then
 sends the verification code (same order as the Android app, so the `EB 06 01 01` verdict
 is visible). The feeder drops links that never send the code within ~4–5 s; an
 authenticated link stays up for minutes even when idle. Setup waits until ~1 s after
-link-up before reporting success and retries if the link died; one test session saw about
-half of fresh links dropped 2–3 s after link-up (not reproduced since).
+link-up before reporting success and retries if the link died.
 
 **Polling:** queries return as soon as the feeder replies. State the feeder pushes after
 verification (feeding status, fault, child lock, prompt sound, power, LED, auto-lock) is
-served from `FeederBLEProtocol.last_state` for 30 s without a query, and a query the
-firmware never answers is not re-sent for 10 minutes.
+served for 30 s without a query. A query the firmware leaves unanswered twice in a row is
+not re-sent for 10 minutes.
 
-Tested through an ESPHome Bluetooth proxy running ESPHome 2026.10.0. Before that update,
-the same proxy failed every connection while enabling notifications (error 19).
+**Frames:** notifications are reassembled into frames and every frame is checked (header,
+length byte, footer, value ranges) before it is decoded; invalid frames are dropped.
 
-#### Feeder control
+Tested through an ESPHome Bluetooth proxy running ESPHome 2026.10.0.
+
+#### Reading everything at once
 
 | Method | Returns | Notes |
 |---|---|---|
-| `feed(portions=1)` | `bool` | 1–15 portions |
-| `set_schedule(schedules)` | `bool` | List of `FeedSchedule` |
-| `query_schedule()` | `list[dict] \| None` | Current schedule from device; `None` if it did not answer (not the same as no feedings) |
-| `sync_time(dt=None)` | — | Syncs device clock (default: now) |
-| `get_device_info()` | `dict` | `device_name`, `device_version` |
+| `refresh(features=None)` | `FeederState` | Connects once (raises `FeederNotConnectedError` if it cannot), then reads what the model supports; pass `model_features(name)` |
+
+`FeederState` fields (all `None` when unknown): `device_name`, `firmware`, `schedule`
+(`list[ScheduleSlot]`), `child_lock`, `prompt_sound`, `led`, `auto_lock`, `atmosphere_light`,
+`long_ring`, `fault` (`FaultFlags`), `feeding_status` (`FeedingStatus`), `power_source`
+(`PowerSource`), `do_not_disturb` (`DndSettings`), `last_feed` (`FeedRecord`), `toy` (TC02 values).
+
+#### Feeding
+
+| Method | Returns | Notes |
+|---|---|---|
+| `feed(portions=1)` | `FeedResult` | 1–15 portions. Waits for the acknowledgement and the feeder's feed report. Truthy unless refused, unanswered or failed; `.outcome` is `dispensed`, `failed`, `acknowledged` (no report in time), `rejected` or `no_response`; `.record` has dispensed/requested portions and fault bits |
+| `set_schedule(schedules)` | `bool` | Up to 10 `FeedSchedule`s; replaces the whole plan |
+| `query_schedule()` | `list[dict] \| None` | `None` if the feeder did not answer (not the same as no feedings) |
+| `get_feed_records()` | `list[FeedRecord]` | Manual and scheduled feeds the feeder reported (it sends its recent history on connect), newest first |
+| `get_last_feed_result()` | `dict \| None` | Newest record as a dict |
+| `sync_time(dt=None)` | `datetime` | Sets the feeder clock (default: `clock()`); `last_time_sync` keeps it. The feeder's own time requests are answered automatically |
+| `get_device_info()` | `dict \| None` | `device_name`, `device_version` as reported |
 | `factory_reset()` | `bool` | |
 
 #### State queries
 
 | Method | Returns | Notes |
 |---|---|---|
-| `get_battery_level()` | `int \| None` | 0–100 % |
 | `get_child_lock_status()` | `bool \| None` | |
 | `get_prompt_sound_status()` | `bool \| None` | |
-| `get_fault_status()` | `int \| None` | 0 = ok |
-| `get_feeding_status()` | `str \| None` | `idle`, `feeding`, `done`, `failed` |
-| `get_do_not_disturb()` | `dict \| None` | `{enabled, start_time, end_time}` |
-| `get_last_feed_result()` | `dict \| None` | Cached from last notification |
+| `get_led_status()`, `get_auto_lock_status()`, `get_atmosphere_light_status()`, `get_long_ring_status()` | `bool \| None` | |
+| `get_fault()` / `get_fault_status()` | `FaultFlags \| None` / `int \| None` | Stuck food, blocked outlet, out of food, low battery |
+| `get_feeding()` / `get_feeding_status()` | `FeedingStatus \| None` / `str \| None` | `idle`, `feeding`, `done`, `failed` |
+| `get_power_source()` / `get_power_mode()` | `PowerSource \| None` / `str \| None` | Battery, mains, or mains with backup batteries |
+| `get_dnd()` / `get_do_not_disturb()` | `DndSettings \| None` / `dict \| None` | Reads the status (17) and, if it has no times, the setting (18) |
+| `get_battery_level()` | `None` | No supported model reports a percentage |
 
-#### Switches
+#### Settings
 
 | Method | Notes |
 |---|---|
@@ -140,34 +168,25 @@ the same proxy failed every connection while enabling notifications (error 19).
 | `set_auto_lock(enabled)` | |
 | `set_atmosphere_light(enabled)` | |
 | `set_long_ring(enabled)` | |
-| `set_do_not_disturb(enabled, start_time="22:00", end_time="08:00")` | |
+| `set_do_not_disturb(enabled, start_time, end_time)` | `"HH:MM"`; both times are required |
 
-#### CP01B (interactive ball feeder)
+#### Listeners
 
-| Method | Notes |
+Each returns an unsubscribe function; callbacks run in the event loop and must not block.
+
+| Method | Called with |
 |---|---|
-| `get_cp01b_state()` | Returns dict of all CP01B DP values |
-| `set_cp01b_operation_mode(value)` | 0–5 |
-| `set_cp01b_rotation_mode(value)` | 0–5 |
-| `set_cp01b_volume(value)` | 0–100 |
-| `set_cp01b_playback_frequency(value)` | 0–10 |
-| `set_cp01b_sound_effect(value)` | 0–10 |
-| `set_cp01b_auto_mode_countdown(value)` | 0–60 minutes |
-| `set_cp01b_fun_mode(value)` | 0–10 |
-| `set_cp01b_prompt_sound(enabled)` | |
+| `add_state_listener(cb)` | Decoded fields of every state frame, pushed or replied (`child_lock`, `fault_code`, `power_source`, `feed_records`, ...) |
+| `add_feed_record_listener(cb)` | `list[FeedRecord]` not seen before, oldest first (includes the history sent after the first connection; filter by time) |
+| `add_connection_listener(cb)` | `True` when a session is up, `False` when the link drops or is closed |
 
 #### TC02 (laser cat teaser)
 
 | Method | Notes |
 |---|---|
-| `get_tc02_state()` | Returns dict of all TC02 DP values |
-| `set_tc02_operation_mode(value)` | 0–5 |
-| `set_tc02_rotation_mode(value)` | 0–5 |
+| `get_tc02_state()` | Dict of the TC02 values the toy reported |
+| `set_tc02_operation_mode(value)`, `set_tc02_rotation_mode(value)`, `set_tc02_mood_light_mode(value)`, `set_tc02_sound_effect(value)`, `set_tc02_playback_frequency(value)`, `set_tc02_led_color(value)` | 0–255 |
 | `set_tc02_color_rgb(r, g, b)` | 0–255 each channel |
-| `set_tc02_mood_light_mode(value)` | 0–10 |
-| `set_tc02_led_color(value)` | 0–255 |
-| `set_tc02_sound_effect(value)` | 0–10 |
-| `set_tc02_playback_frequency(value)` | 0–10 |
 | `set_tc02_volume(value)` | 0–100 |
 | `set_tc02_auto_mode_countdown(value)` | 0–60 minutes |
 
@@ -175,7 +194,7 @@ the same proxy failed every connection while enabling notifications (error 19).
 
 | Param | Type | Notes |
 |---|---|---|
-| `weekdays` | `list[str]` or `Weekday` | `["mon", "wed"]` or `Weekday.ALL_DAYS` |
+| `weekdays` | `list[str]` | `["mon", "wed"]` or `Weekday.ALL_DAYS`; unknown names raise `ValueError` |
 | `time` | `str` | `"HH:MM"` |
 | `portions` | `int` | 1–15 |
 | `enabled` | `bool` | |
@@ -191,11 +210,14 @@ from petnetizen_feeder import model_features, decode_fault_flags
 
 f = model_features("Du-W11B_E6C00709A3D3")   # advertised BLE name
 f.child_lock, f.do_not_disturb               # True, False
+f.kind, f.supported, f.dispenses_food        # "feeder", True, True
+f.backup_battery, f.desiccant                # True, True
 decode_fault_flags(0x05)                     # stuck_grain + out_of_food
 ```
 
 `model_features()` mirrors the Pet Netizen app's per-model feature list and returns
-`None` for models it doesn't know.
+`None` for models it doesn't know. `MAX_PORTIONS` (15) and `MAX_SCHEDULE_SLOTS` (10) are the
+app's limits for every model.
 
 ## Protocol
 

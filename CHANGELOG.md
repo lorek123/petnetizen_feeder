@@ -9,6 +9,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Nothing yet.
 
+## [0.13.0] - 2026-12-19
+
+Correctness first: nothing the library reports or writes may be a guess.
+
+### Fixed
+
+- **Schedule decoding could corrupt the plan.** The `11` decoder treated a first byte of 1–15
+  as a slot count, so a plan whose first slot ran on Sunday only (or a few other day sets)
+  decoded as garbage, which callers then wrote back. The app has no count byte; neither do we.
+  An empty plan now decodes as `[]`.
+- **Frames are validated.** Notifications are reassembled into whole frames (long frames may
+  arrive in pieces) and checked for header `EB`, a length byte that matches, footer `AE` and
+  in-range values (times, record dates). Invalid frames are dropped instead of decoded.
+- **Writes no longer fail silently.** LED, auto-lock, atmosphere light, long ring,
+  do-not-disturb, time sync and TC02 setters swallowed write errors and returned `True`.
+  Every write now raises `FeederError` when it cannot be sent, and setters wait for the
+  feeder's echo instead of sleeping.
+- **`feed()` reports what happened.** Old feed history the feeder re-sends no longer counts
+  as completion, a refused command (`08` reply 0) is no longer success, and a concurrent query
+  can no longer wipe the reply. Portions are validated (1–15).
+- `get_tc02_state()` returned values from earlier sessions when the toy did not answer.
+- Power source `2` (mains with backup batteries) is decoded; unknown codes are no longer
+  reported as "DC Power". Unknown feeding status codes are `None`, not `"unknown(N)"`.
+- Do-not-disturb: a 1-byte `17` status is decoded; times are then read from `18`. Writing `18`
+  invalidates the cached `17`. `set_do_not_disturb()` requires both times (no 22:00/08:00
+  default).
+- One missed reply no longer mutes a query for 10 minutes; it takes two in a row.
+- The feeder's own time-sync and heartbeat requests are answered from referenced tasks.
+- The test fixture for the manual feed report had lost a record; replaced with a fresh
+  capture from a Du-W11B (all frames' length bytes match their size).
+
+### Changed (breaking)
+
+- `feed()` returns a `FeedResult` (truthy as before when the feed was accepted and did not fail).
+- `get_device_info()` returns `None` when the feeder does not answer (was empty strings).
+- `sync_time()` returns the `datetime` written and raises on failure.
+- `get_battery_level()` always returns `None`: no supported model reports a percentage over
+  this protocol (the old byte-5 decode never matched a real frame).
+- **DU-F14B and DU-CP01B are refused** (`FeederUnsupportedError`): the app uses another frame
+  format and command table for them, which this library does not implement. The CP01B methods
+  are removed.
+- Discovery matches `Du-`/`DU-`, `JK` and `ALI` name prefixes only (no more `PET`, `FEED` or
+  bare `Du`, which matched unrelated devices).
+- Routine connection messages are logged at DEBUG; `last_error` keeps the reason.
+
+### Added
+
+- `WEEKDAY_ORDER` (mon … sun, the order schedules report days in).
+- Typed values in `petnetizen_feeder.types`: `FeederState`, `ScheduleSlot`, `FeedRecord`,
+  `FeedResult`/`FeedOutcome`, `FaultFlags`, `DndSettings`, `FeedingStatus`, `PowerSource`, and
+  the `FeederError` hierarchy (`FeederNotConnectedError`, `FeederWriteError`,
+  `FeederVerificationError`, `FeederUnsupportedError`).
+- `refresh(features)`: one call that connects once and reads everything the model supports.
+- `get_feed_records()` and `add_feed_record_listener()`: the full manual and scheduled feed
+  history, de-duplicated.
+- `add_connection_listener()`, `device_type`, `connected_at`, `last_time_sync`.
+- `get_fault()`, `get_feeding()`, `get_power_source()`, `get_dnd()` typed getters.
+- `ModelFeatures`: `kind` (feeder / snack / toy), `supported`, `backup_battery`, `desiccant`,
+  `blocked_detect`, `dispenses_food`; `MAX_PORTIONS`, `MAX_SCHEDULE_SLOTS`.
+- Input validation (`ValueError`) for schedules, portions, DND times and toy values.
+- `py.typed` marker.
+- Project URLs point at the real repository.
+
 ## [0.12.0] - 2026-12-19
 
 ### Changed
