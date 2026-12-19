@@ -327,7 +327,7 @@ async def test_schedule_and_device_info_return_on_reply():
     assert asyncio.get_running_loop().time() - t < 0.5  # not 4 s + 2 s
 
     assert slots == [
-        {"weekdays": ["sun", "mon", "tue", "wed", "thu", "fri", "sat"],
+        {"weekdays": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
          "time": "08:00", "portions": 2, "enabled": True}
     ]
     assert details == {"device_name": "Du-W11B", "device_version": "110"}

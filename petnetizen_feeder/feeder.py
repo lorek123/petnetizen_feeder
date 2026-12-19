@@ -95,6 +95,8 @@ SET_REPLY_TIMEOUT_S = 1.0
 # Manual feed: wait this long for the acknowledgement, then for the result.
 FEED_ACK_TIMEOUT_S = 3.0
 FEED_RESULT_TIMEOUT_S = 15.0
+# After a done/failed status, how long to wait for the feed report itself.
+FEED_REPORT_GRACE_S = 2.0
 
 # Attempts per connect()/ensure_connected() call.
 CONNECT_ATTEMPTS = 3
@@ -107,8 +109,12 @@ UNSUPPORTED_DEVICE_TYPES = ("f14b", "cp01b")
 
 _VERIFICATION_REJECTED = "verification code rejected by feeder"
 
-# Weekday bitmask values (from FeedInfo.Companion.getWeekValue)
+# Weekday bitmask values
 WEEKDAY_BITMASK = WEEKDAY_BITS
+
+
+async def _nothing_to_send() -> None:
+    """``request()`` send step for a reply that comes unasked."""
 
 
 def _parse_hhmm(value: str, what: str) -> tuple:
@@ -272,6 +278,12 @@ class FeederDevice:
             raise FeederUnsupportedError(
                 f"{self._protocol.device_type} feeders use a different protocol"
             )
+        async with self._reconnect_lock:
+            if self.is_connected:
+                return True
+            return await self._connect_locked(ble_client)
+
+    async def _connect_locked(self, ble_client: Optional[Any]) -> bool:
         _LOGGER.debug("Connecting to feeder %s", self.address)
         if ble_client is not None:
             ok = await self._open_session(ble_client)
@@ -358,6 +370,23 @@ class FeederDevice:
     async def _open_session(
         self, ble_client: Optional[Any], replace: bool = False
     ) -> bool:
+        """Open a session; on failure the link is closed, not left half open.
+
+        A half-open link holds a BLE proxy slot and the feeder's only
+        connection (blocking the phone app) until the next attempt.
+        """
+        try:
+            ok = await self._open_session_once(ble_client, replace)
+        except Exception as exc:
+            self._protocol.last_error = f"session setup failed: {exc}"
+            ok = False
+        if not ok:
+            await self._close_quietly()
+        return ok
+
+    async def _open_session_once(
+        self, ble_client: Optional[Any], replace: bool = False
+    ) -> bool:
         """Bring up GATT, notifications and authentication on one link.
 
         Order matches the Android app (Nordic BleManager): enable
@@ -380,7 +409,6 @@ class FeederDevice:
         verified = await protocol.send_verification_code(self.verification_code)
         if verified is False:
             protocol.last_error = _VERIFICATION_REJECTED
-            await self._close_quietly()
             return False
         if verified is None:
             _LOGGER.debug(
@@ -419,12 +447,17 @@ class FeederDevice:
         """Disconnect from the device"""
         _LOGGER.debug("Disconnecting from feeder %s", self.address)
         self._cancel_heartbeat()
-        was_connected = self._connected
-        await self._protocol.disconnect()
-        self._connected = False
-        _LOGGER.debug("Disconnected from feeder %s", self.address)
-        if was_connected:
-            self._protocol._notify_connection(False)
+        protocol = self._protocol
+        # A drop already told listeners (handle_disconnect clears session_ready).
+        notify = self._connected and protocol.session_ready
+        try:
+            await protocol.disconnect()
+        finally:
+            self._connected = False
+            protocol.session_ready = False
+            _LOGGER.debug("Disconnected from feeder %s", self.address)
+            if notify:
+                protocol._notify_connection(False)
 
     # ------------------------------------------------------------------
     # Heartbeat
@@ -434,7 +467,7 @@ class FeederDevice:
         """Start the background heartbeat task, cancelling any existing one."""
         self._cancel_heartbeat()
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             return
         self._heartbeat_task = loop.create_task(self._heartbeat_loop())
@@ -594,8 +627,14 @@ class FeederDevice:
         return True
 
     async def _write_bool(self, cmd: str, enabled: bool, what: str) -> bool:
+        data = bytes([1 if enabled else 0])
+        # The feeder echoes the value it now holds (EB 0F 01 01 after LED on,
+        # measured on a Du-W11B); another value means it did not take the write.
         return await self._write_setting(
-            cmd, bytes([1 if enabled else 0]), f"{what}={'on' if enabled else 'off'}"
+            cmd,
+            data,
+            f"{what}={'on' if enabled else 'off'}",
+            refused=lambda reply: reply.get("data_bytes", b"")[:1] != data,
         )
 
     async def feed(self, portions: int = 1, *, fast: bool = True) -> FeedResult:
@@ -621,16 +660,39 @@ class FeederDevice:
         known = set(protocol._feed_records)
         loop = asyncio.get_running_loop()
         done: asyncio.Future = loop.create_future()
+        # A done/failed status counts only once this feed was acknowledged or
+        # seen running: a leftover status from an earlier feed is not ours.
+        started = False
+
+        def ours(record: FeedRecord) -> bool:
+            return (
+                record.key not in known
+                and not record.scheduled
+                and record.requested == portions
+            )
 
         def completion(decoded: dict) -> bool:
-            if decoded.get("command") == CMD_MANUAL_FEED_RESULT:
-                return any(r.key not in known for r in decoded.get("records", ()))
-            return decoded.get("feeding_status") in (2, 3)  # done / failed
+            nonlocal started
+            command = decoded.get("command")
+            if command == CMD_FEEDING:
+                started = started or decoded.get("feed_response") == 1
+                return False
+            if command == CMD_MANUAL_FEED_RESULT:
+                return any(ours(r) for r in decoded.get("records", ()))
+            status = decoded.get("feeding_status")
+            if status == 1:
+                started = True
+                return False
+            return started and status in (2, 3)  # done / failed
 
         # Register the completion waiter before sending: the report can arrive
         # right after the acknowledgement.
         protocol._waiters.append(
-            (frozenset((CMD_MANUAL_FEED_RESULT, CMD_FEEDING_STATUS)), done, completion)
+            (
+                frozenset((CMD_FEEDING, CMD_MANUAL_FEED_RESULT, CMD_FEEDING_STATUS)),
+                done,
+                completion,
+            )
         )
         try:
             _LOGGER.debug("Feeding %d portion(s)", portions)
@@ -639,20 +701,29 @@ class FeederDevice:
                 (CMD_FEEDING,),
                 FEED_ACK_TIMEOUT_S,
             )
-            if ack is None and not done.done():
-                return FeedResult(FeedOutcome.NO_RESPONSE, portions)
             if ack is not None and ack.get("feed_response") == 0:
                 return FeedResult(FeedOutcome.REJECTED, portions)
+            if ack is None and not done.done():
+                return FeedResult(FeedOutcome.NO_RESPONSE, portions)
             try:
                 result = await asyncio.wait_for(asyncio.shield(done), FEED_RESULT_TIMEOUT_S)
             except TimeoutError:
                 return FeedResult(FeedOutcome.ACKNOWLEDGED, portions)
+            if not any(ours(r) for r in result.get("records", ())):
+                # Status first: the feed report (dispensed portions, faults)
+                # usually follows within a moment, and it says more.
+                await protocol.request(
+                    _nothing_to_send,
+                    (CMD_MANUAL_FEED_RESULT,),
+                    FEED_REPORT_GRACE_S,
+                    match=lambda d: any(ours(r) for r in d.get("records", ())),
+                )
         finally:
             protocol._waiters[:] = [w for w in protocol._waiters if w[1] is not done]
             if not done.done():
                 done.cancel()
 
-        records = [r for r in result.get("records", ()) if r.key not in known]
+        records = [r for r in protocol._feed_records.values() if ours(r)]
         if records:
             record = max(records, key=lambda r: r.time)
             outcome = FeedOutcome.DISPENSED if record.success else FeedOutcome.FAILED
@@ -742,11 +813,11 @@ class FeederDevice:
     ) -> Optional[Dict]:
         """Return state for ``command_code`` (str or tuple of codes), or None.
 
-        Serves a value seen in this session within ``max_age`` seconds from
-        cache; otherwise sends the query and returns as soon as the reply
-        arrives (or None after ``timeout``).  With ``skip_unanswered``, a query
-        left unanswered ``UNANSWERED_LIMIT`` times in a row in this session
-        returns None without being re-sent for ``UNANSWERED_RETRY_S``.
+        Serves the command's own fields seen in this session within
+        ``max_age`` seconds from cache; otherwise sends the query and returns
+        as soon as the reply arrives (or None after ``timeout``).  With
+        ``skip_unanswered``, a query left unanswered ``UNANSWERED_LIMIT`` times
+        in a row returns None without being re-sent for ``UNANSWERED_RETRY_S``.
         A query that cannot be written returns None.
         """
         await self._require_link()
@@ -756,11 +827,12 @@ class FeederDevice:
         session_start = protocol.connected_at or 0.0
         for code in codes:
             seen = protocol.last_seen.get(code)
-            if seen is not None and seen >= session_start and now - seen <= max_age:
-                return {**protocol.last_state, "command": code}
+            fields = protocol.last_fields.get(code)
+            if fields and seen is not None and seen >= session_start and now - seen <= max_age:
+                return {**fields, "command": code}
+        # Counted across sessions: with a link per poll, a per-session count
+        # would re-send every unsupported query on every poll.
         misses, missed_at = self._unanswered.get(codes, (0, 0.0))
-        if missed_at < session_start:
-            misses = 0
         if (
             skip_unanswered
             and misses >= UNANSWERED_LIMIT
@@ -998,7 +1070,7 @@ class FeederDevice:
 
     # ------------------------------------------------------------------
     # TC02 (Du-TC02 laser cat teaser)
-    # real_tags 50-59 per ble-device-type.json dpMappings
+    # commands 50-59
     # ------------------------------------------------------------------
 
     async def get_tc02_state(self) -> Dict:

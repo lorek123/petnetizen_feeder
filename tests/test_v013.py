@@ -36,6 +36,7 @@ def short_timeouts(monkeypatch):
     monkeypatch.setattr(feeder_mod, "SET_REPLY_TIMEOUT_S", 0.05)
     monkeypatch.setattr(feeder_mod, "FEED_ACK_TIMEOUT_S", 0.1)
     monkeypatch.setattr(feeder_mod, "FEED_RESULT_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(feeder_mod, "FEED_REPORT_GRACE_S", 0.1)
 
 
 class FailingClient(FakeClient):
@@ -63,7 +64,7 @@ def test_schedule_has_no_count_byte():
     decoded = decode(frame(0x11, 0x01, 8, 0, 1, 1, 0x7F, 18, 0, 2, 0))
     assert decoded["feed_plan_slots"] == [
         {"weekdays": ["sun"], "time": "08:00", "portions": 1, "enabled": True},
-        {"weekdays": ["sun", "mon", "tue", "wed", "thu", "fri", "sat"],
+        {"weekdays": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
          "time": "18:00", "portions": 2, "enabled": False},
     ]
 
@@ -80,7 +81,6 @@ def test_empty_schedule_is_an_empty_list():
         bytes([0xEB, 0x0D, 0x01, 0x01, 0x00, 0x00]),  # bad footer
         frame(0x11, 0x7F, 8, 0, 1),  # truncated schedule slot
         frame(0x11, 0x7F, 25, 0, 1, 1),  # hour out of range
-        frame(0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 1, 0),  # impossible date
         frame(0x18, 1, 22, 0),  # DND setting too short
     ],
 )
@@ -88,6 +88,15 @@ def test_invalid_frames_carry_no_state(data):
     decoded = decode(data)
     assert "error" in decoded
     assert not {"child_lock", "feed_plan_slots", "feed_records", "do_not_disturb"} & decoded.keys()
+
+
+def test_record_with_impossible_date_is_skipped_not_the_frame():
+    bad = (0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 1, 0)
+    good = (26, 12, 19, 21, 15, 5, 3, 3, 0)
+    decoded = decode(frame(0x0C, *bad, *good))
+    assert "error" not in decoded
+    (record,) = decoded["records"]
+    assert (record.time, record.dispensed) == (datetime(2026, 12, 19, 21, 15, 5), 3)
 
 
 async def test_fragmented_frame_is_reassembled_and_garbage_dropped():
@@ -328,7 +337,7 @@ async def test_refresh_reads_what_the_model_supports():
     assert await feeder.connect()
     state = await feeder.refresh(model_features("Du-W11B_E6C00709A3D3"))
     assert (state.device_name, state.firmware) == ("Du-W11B", "110")
-    assert state.schedule[0].weekdays == ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+    assert state.schedule[0].weekdays == ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
     assert state.child_lock is True and state.led is True and state.prompt_sound is False
     assert state.power_source is PowerSource.DC
     assert state.feeding_status is FeedingStatus.IDLE
@@ -369,3 +378,144 @@ async def test_sync_time_returns_what_was_written():
     assert await feeder.sync_time() == fixed
     assert feeder.last_time_sync == fixed
     await feeder.disconnect()
+
+
+# --- 0.13.1 fixes -----------------------------------------------------------------
+
+
+async def test_leftover_done_status_without_ack_is_no_response():
+    client = FeedingClient(ack=None, record=None)
+    feeder, _ = make_feeder([client])
+    assert await feeder.connect()
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.01, client._notify, frame(0x09, 0x02))  # from an earlier feed
+    assert (await feeder.feed(1)).outcome is FeedOutcome.NO_RESPONSE
+    await feeder.disconnect()
+
+
+async def test_report_after_done_status_is_still_used():
+    client = FeedingClient(record=None)
+    feeder, _ = make_feeder([client])
+    assert await feeder.connect()
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.03, client._notify, frame(0x09, 0x02))
+    loop.call_later(0.06, client._notify, frame(0x0C, 26, 12, 19, 18, 0, 0, 0, 2, 0x04))
+    result = await feeder.feed(2)
+    assert not result and result.outcome is FeedOutcome.FAILED
+    assert result.record is not None and result.record.fault.out_of_food
+    await feeder.disconnect()
+
+
+async def test_low_battery_bit_alone_is_a_successful_feed():
+    client = FeedingClient(record=(26, 12, 19, 18, 0, 0, 2, 2, 0x10))
+    feeder, _ = make_feeder([client])
+    assert await feeder.connect()
+    result = await feeder.feed(2)
+    assert result and result.outcome is FeedOutcome.DISPENSED
+    await feeder.disconnect()
+
+
+async def test_on_off_write_echoing_another_value_is_refused():
+    client = FakeClient(replies={0x0D: frame(0x0D, 0x00)})
+    feeder, _ = make_feeder([client])
+    assert await feeder.connect()
+    assert await feeder.set_child_lock(True) is False
+    assert await feeder.set_child_lock(False) is True
+    await feeder.disconnect()
+
+
+async def test_concurrent_connects_open_one_link():
+    clients = [FakeClient(), FakeClient()]
+    feeder, handed_out = make_feeder(clients)
+    assert await asyncio.gather(feeder.connect(), feeder.connect()) == [True, True]
+    assert len(handed_out) == 1
+    await feeder.disconnect()
+
+
+class NoNotifyClient(FakeClient):
+    async def start_notify(self, char, handler):
+        raise RuntimeError("notify failed")
+
+
+async def test_failed_session_setup_closes_the_link(monkeypatch):
+    from petnetizen_feeder import protocol as protocol_mod
+
+    monkeypatch.setattr(protocol_mod, "NOTIFY_RETRY_DELAY_S", 0.0)
+    clients = [NoNotifyClient() for _ in range(3)]
+    feeder, handed_out = make_feeder(clients)
+    assert not await feeder.connect()
+    assert handed_out and not any(c.connected for c in handed_out)
+
+
+async def test_cache_serves_only_the_asked_commands_own_fields():
+    client = FakeClient(replies={0x0D: frame(0x0D, 0x01)})
+    feeder, _ = make_feeder([client])
+    assert await feeder.connect()
+    assert await feeder.get_child_lock_status() is True
+    client._notify(frame(0x0D))  # empty: decodes nothing
+    client.replies[0x0D] = frame(0x0D, 0x00)
+    # The empty frame neither refreshes nor replaces the cached answer.
+    assert feeder._protocol.last_fields["0D"]["child_lock"] is True
+    await feeder.disconnect()
+
+
+async def test_unanswered_queries_stay_skipped_across_sessions():
+    clients = [FakeClient(), FakeClient()]
+    feeder, _ = make_feeder(clients)
+    assert await feeder.connect()
+    assert await feeder.get_long_ring_status() is None
+    assert await feeder.get_long_ring_status() is None
+    await feeder.disconnect()
+    assert await feeder.connect()
+    before = len(clients[1].writes)
+    assert await feeder.get_long_ring_status() is None
+    assert len(clients[1].writes) == before  # not re-sent on the new link
+    await feeder.disconnect()
+
+
+def test_reassembly_resynchronizes_after_junk():
+    protocol = FeederBLEProtocol(ADDRESS)
+    seen = []
+    protocol._state_listeners.append(seen.append)
+    protocol.notification_handler(None, bytearray(b"\x01\x02" + frame(0x0D, 0x01)))
+    # An EB with a huge length byte that is not a frame must not swallow the next one.
+    protocol.notification_handler(None, bytearray(bytes([0xEB, 0x30, 0x40, 0x00]) + frame(0x12, 0x01)))
+    assert [f.get("child_lock", f.get("prompt_sound")) for f in seen] == [True]
+    assert protocol.last_state["child_lock"] is True
+
+
+async def test_pending_request_fails_when_the_link_drops():
+    client = FakeClient()
+    feeder, _ = make_feeder([client])
+    assert await feeder.connect()
+    protocol = feeder._protocol
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.02, client.drop)
+    with pytest.raises(FeederNotConnectedError):
+        await protocol.request(protocol.query_feeder_plan, ("11",), 5.0)
+
+
+async def test_time_sync_answer_is_not_echoed():
+    client = FakeClient()
+    feeder, _ = make_feeder([client])
+    assert await feeder.connect()
+    await feeder.sync_time(datetime(2026, 12, 19, 21, 0, 0))
+    client._notify(frame(0x05, 26, 12, 19, 21, 0, 0))  # the feeder's answer
+    await asyncio.sleep(0.01)
+    assert sum(w[1] == 0x05 for w in client.writes) == 1
+    await feeder.disconnect()
+
+
+def test_device_type_from_name_prefix_only():
+    from petnetizen_feeder.protocol import detect_device_type
+
+    assert detect_device_type("JK-feeder") == "jk"
+    assert detect_device_type("ALI-feeder") == "ali"
+    assert detect_device_type("Du-W11B_ALIJK1") == "standard"
+
+
+def test_decoded_weekdays_are_monday_first_and_settings_are_bools():
+    slots = decode(frame(0x11, 0x03, 8, 0, 1, 1))["feed_plan_slots"]
+    assert slots[0]["weekdays"] == ["mon", "sun"]
+    assert decode(frame(0x0D, 0x01))["child_lock"] is True
+    assert decode(frame(0x12, 0x00))["prompt_sound"] is False

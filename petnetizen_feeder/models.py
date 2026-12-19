@@ -1,5 +1,5 @@
 """
-Per-model feature support, from the Pet Netizen app's ble-device-type.json (app 2.3.6).
+Per-model feature support, as the Pet Netizen app (2.3.6) offers it for each model.
 
 A feature counts as supported only when the app enables it for the model (its
 ``params`` flag) and the model's DP mapping uses the command code this library

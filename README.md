@@ -109,15 +109,23 @@ Main device controller.
 sends the verification code (same order as the Android app, so the `EB 06 01 01` verdict
 is visible). The feeder drops links that never send the code within ~4–5 s; an
 authenticated link stays up for minutes even when idle. Setup waits until ~1 s after
-link-up before reporting success and retries if the link died.
+link-up before reporting success and retries if the link died. A failed attempt closes
+its link, so it never holds the feeder's single connection (or a proxy slot). Concurrent
+`connect()` calls share one link.
 
 **Polling:** queries return as soon as the feeder replies. State the feeder pushes after
 verification (feeding status, fault, child lock, prompt sound, power, LED, auto-lock) is
 served for 30 s without a query. A query the firmware leaves unanswered twice in a row is
-not re-sent for 10 minutes.
+not re-sent for 10 minutes, even across reconnects.
+
+**Writes:** on/off settings count as refused (`False`) when the feeder echoes a different
+value; a setting the firmware does not echo counts as sent. If the link drops while a
+request waits for its reply, the request raises `FeederNotConnectedError`.
 
 **Frames:** notifications are reassembled into frames and every frame is checked (header,
-length byte, footer, value ranges) before it is decoded; invalid frames are dropped.
+length byte, footer, value ranges) before it is decoded; invalid frames are dropped, and
+reassembly resynchronizes on the next frame header after junk. A feed record with an
+impossible date is skipped; the rest of its frame is kept.
 
 Tested through an ESPHome Bluetooth proxy running ESPHome 2026.10.0.
 
@@ -136,7 +144,7 @@ Tested through an ESPHome Bluetooth proxy running ESPHome 2026.10.0.
 
 | Method | Returns | Notes |
 |---|---|---|
-| `feed(portions=1)` | `FeedResult` | 1–15 portions. Waits for the acknowledgement and the feeder's feed report. Truthy unless refused, unanswered or failed; `.outcome` is `dispensed`, `failed`, `acknowledged` (no report in time), `rejected` or `no_response`; `.record` has dispensed/requested portions and fault bits |
+| `feed(portions=1)` | `FeedResult` | 1–15 portions. Waits for the acknowledgement and the feeder's feed report. Truthy unless refused, unanswered or failed; `.outcome` is `dispensed`, `failed`, `acknowledged` (no report in time), `rejected` or `no_response`; `.record` has dispensed/requested portions and fault bits. A done/failed status counts only after this feed's acknowledgement; low battery alone does not fail a feed |
 | `set_schedule(schedules)` | `bool` | Up to 10 `FeedSchedule`s; replaces the whole plan |
 | `query_schedule()` | `list[dict] \| None` | `None` if the feeder did not answer (not the same as no feedings) |
 | `get_feed_records()` | `list[FeedRecord]` | Manual and scheduled feeds the feeder reported (it sends its recent history on connect), newest first |
