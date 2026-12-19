@@ -56,6 +56,7 @@ Correctness first: nothing the library reports or writes may be a guess.
 
 ### Added
 
+- `WEEKDAY_ORDER` (mon … sun, the order schedules report days in).
 - Typed values in `petnetizen_feeder.types`: `FeederState`, `ScheduleSlot`, `FeedRecord`,
   `FeedResult`/`FeedOutcome`, `FaultFlags`, `DndSettings`, `FeedingStatus`, `PowerSource`, and
   the `FeederError` hierarchy (`FeederNotConnectedError`, `FeederWriteError`,

@@ -47,6 +47,7 @@ from .protocol import decode_fault_flags, detect_device_type
 from .types import (
     MAX_PORTIONS,
     MAX_SCHEDULE_SLOTS,
+    WEEKDAY_ORDER,
     DndSettings,
     FaultFlags,
     FeederError,
@@ -67,6 +68,7 @@ __version__ = "0.13.0"
 __all__ = [
     "MAX_PORTIONS",
     "MAX_SCHEDULE_SLOTS",
+    "WEEKDAY_ORDER",
     "ConnectionFactory",
     "DndSettings",
     "FaultFlags",
