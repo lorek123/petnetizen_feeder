@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Nothing yet.
 
+## [0.13.1] - 2026-12-19
+
+### Fixed
+
+- **`feed()` could report a feed that never happened.** A leftover "done" status (from an
+  earlier feed, or a concurrent poll) completed the feed even without an acknowledgement.
+  A done/failed status now counts only after this feed's acknowledgement or a "feeding"
+  status. When the status comes first, the feed report that follows is still used, so an
+  out-of-food result is no longer lost.
+- **Low battery alone failed a feed.** `FeedRecord.success` now ignores the low-battery bit;
+  stuck food, a blocked outlet or an empty hopper still fail it.
+- **One record with an impossible date dropped the whole feed history frame.** It is skipped
+  and the rest kept.
+- **A failed connection attempt left its link open**, holding the feeder's only connection
+  (and a Bluetooth proxy slot). Every failed session setup now closes it.
+- **Concurrent `connect()` calls opened two links.** `connect()` is serialized and returns
+  at once when already connected.
+- **On/off writes the feeder did not take reported success.** The feeder echoes the value it
+  holds (measured on a Du-W11B); a different echo now returns `False`.
+- **Pending requests waited out their timeout after the link dropped**; they now raise
+  `FeederNotConnectedError` at once.
+- **The cache could answer with another command's or an older session's values.** A cache
+  hit returns only that command's own fields; frames that decode nothing do not refresh it.
+- **Unsupported queries were re-sent on every new link**, costing seconds per poll when the
+  link is closed between polls. The two-miss rule now spans reconnects.
+- **Reassembly dropped a valid frame after junk** in the same notification, or held up later
+  frames behind a bogus header. It now resynchronizes on the next header.
+- **The protocol layer reconnected without verification** (standalone mode); the feeder drops
+  such links. It now raises `FeederNotConnectedError`; `FeederDevice` reconnects properly.
+- A raising reply matcher no longer aborts frame handling; a device time-sync frame right after
+  our own sync is not answered again (no sync ping-pong); `disconnect()` notifies listeners
+  once and keeps its state right if the disconnect raises.
+- `detect_device_type` matches `JK`/`ALI` as name prefixes, like discovery.
+
+### Changed
+
+- Decoded schedule weekdays are Monday-first (`WEEKDAY_ORDER`), as `FeedSchedule` and
+  `ScheduleSlot` document. Pushed `child_lock` / `prompt_sound` values are bools, as `refresh()`
+  returns them.
+
 ## [0.13.0] - 2026-12-19
 
 Correctness first: nothing the library reports or writes may be a guess.

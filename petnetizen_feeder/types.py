@@ -14,7 +14,7 @@ from typing import Optional
 
 WEEKDAY_ORDER = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
-# Schedule weekday bits (app FeedInfo.getWeekValue).
+# Schedule weekday bits.
 WEEKDAY_BITS = {"sun": 1, "mon": 2, "tue": 4, "wed": 8, "thu": 16, "fri": 32, "sat": 64}
 
 MAX_PORTIONS = 15  # app params feed_count, same for every model
@@ -87,7 +87,7 @@ _POWER_SOURCE_CODES = {
 
 @dataclass(frozen=True)
 class FaultFlags:
-    """Fault bits (command 0A and feed records; app FeederFaultBean)."""
+    """Fault bits (command 0A and feed records)."""
 
     raw: int
     stuck_grain: bool
@@ -144,7 +144,7 @@ class DndSettings:
 
 @dataclass(frozen=True)
 class FeedRecord:
-    """One feeding the feeder recorded (commands 0B/0C, app FeederResultBean)."""
+    """One feeding the feeder recorded (commands 0B/0C)."""
 
     time: datetime  # feeder local time, naive
     scheduled: bool  # 0B plan feed, else 0C manual feed
@@ -154,7 +154,10 @@ class FeedRecord:
 
     @property
     def success(self) -> bool:
-        return self.fault.raw == 0 and self.dispensed >= self.requested
+        """All portions out and no dispensing fault (low battery is not one)."""
+        return self.dispensed >= self.requested and not (
+            self.fault.stuck_grain or self.fault.food_blocked or self.fault.out_of_food
+        )
 
     @property
     def key(self) -> tuple:

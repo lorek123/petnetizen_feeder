@@ -2,7 +2,7 @@
 Low-level BLE protocol implementation for Petnetizen feeders.
 
 Frames sent to the feeder:   EA <cmd> <len> <data...> 00 AE
-Frames from the feeder:      EB <cmd> <len> <data...> 00 AE
+Frames from the feeder:      EB <cmd> <len> <data...> <chk> AE  (chk is not checked)
 
 Incoming notifications are reassembled into frames (a long frame can arrive in
 several notifications when the MTU is small) and every frame is validated
@@ -30,6 +30,7 @@ from .types import (
     FeedRecord,
     PowerSource,
     WEEKDAY_BITS,
+    WEEKDAY_ORDER,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,12 +53,18 @@ DEFAULT_VERIFICATION_CODE = "00000000"
 # A device-initiated CMD_HEARTBEAT arriving this soon after we sent one is the
 # feeder's reply to ours, not a ping that needs an echo.
 HEARTBEAT_ACK_WINDOW_S = 5.0
+# A time-sync frame from the feeder this soon after ours is taken as its
+# answer, not a new request (guards against a sync ping-pong).
+TIME_SYNC_ECHO_WINDOW_S = 2.0
 
 # How long send_verification_code() waits for the SET_FAMILY_ID reply.
 VERIFICATION_REPLY_TIMEOUT_S = 2.0
 
 # Fragments of one frame must arrive within this window; older partial data is dropped.
 FRAGMENT_TIMEOUT_S = 1.0
+
+# Pause between attempts to enable notifications.
+NOTIFY_RETRY_DELAY_S = 2.0
 
 # Feed records kept for de-duplication and get_feed_records().
 MAX_FEED_RECORDS = 100
@@ -116,7 +123,7 @@ CP01B_AUTO_COUNTDOWN = "35"
 CP01B_PROMPT_SOUND   = "36"
 CP01B_FUN_MODE       = "3E"
 
-# Du-TC02 (laser cat teaser) real_tag command bytes from ble-device-type.json dpMappings
+# Du-TC02 (laser cat teaser) command bytes
 TC02_OPERATION_MODE  = "50"
 TC02_ROTATION_MODE   = "51"
 TC02_COLOR_RGB       = "52"  # 3-byte payload: R G B (each 0-255)
@@ -196,9 +203,9 @@ def detect_device_type(device_name: Optional[str] = None) -> str:
         return "standard"
 
     name_upper = device_name.upper()
-    if "JK" in name_upper:
+    if name_upper.startswith("JK"):
         return "jk"
-    elif "ALI" in name_upper or "ALIBABA" in name_upper:
+    elif name_upper.startswith("ALI"):
         return "ali"
     elif "CP01B" in name_upper:
         return "cp01b"
@@ -248,7 +255,7 @@ async def discover_feeders(timeout: float = 10.0) -> List[Tuple[str, str, str]]:
 
 
 def decode_fault_flags(fault_code: int) -> dict:
-    """Split a FAULT (0A) code into the problems the app shows (FeederFaultBean bits).
+    """Split a FAULT (0A) code into the problems the app shows.
 
     The app treats ``low_battery`` as meaningful only while running on batteries.
     See also ``FaultFlags.from_code``.
@@ -263,11 +270,11 @@ def decode_fault_flags(fault_code: int) -> dict:
 
 
 def _decode_weekdays(value: int) -> list:
-    return [day for day, bit in WEEKDAY_BITS.items() if value & bit]
+    return [day for day in WEEKDAY_ORDER if value & WEEKDAY_BITS[day]]
 
 
 def _decode_schedule(data: bytes) -> list:
-    """QUERY_FEEDER_PLAN reply: 5 bytes per slot, from offset 0 (app BleFeederScheduleCodec)."""
+    """QUERY_FEEDER_PLAN reply: 5 bytes per slot, from offset 0, no count byte."""
     if len(data) % 5:
         raise ValueError(f"schedule data is {len(data)} bytes, not a multiple of 5")
     slots = []
@@ -290,16 +297,22 @@ def _decode_feed_records(data: bytes, scheduled: bool) -> list:
     """Feed reports (0B scheduled, 0C manual): 9 bytes per record, newest first.
 
     YY MM DD hh mm ss, portions dispensed, portions requested, fault bits
-    (app FeederResultBean).
+    in that order.
     """
     if len(data) % 9:
         raise ValueError(f"feed report data is {len(data)} bytes, not a multiple of 9")
     records = []
     for offset in range(0, len(data), 9):
         r = data[offset : offset + 9]
+        try:
+            when = datetime(2000 + r[0], r[1], r[2], r[3], r[4], r[5])
+        except ValueError:
+            # e.g. a feed made while the feeder's clock was lost; keep the rest.
+            _LOGGER.debug("Skipping feed record with an invalid time: %s", r.hex().upper())
+            continue
         records.append(
             FeedRecord(
-                time=datetime(2000 + r[0], r[1], r[2], r[3], r[4], r[5]),  # ValueError if invalid
+                time=when,
                 scheduled=scheduled,
                 dispensed=r[6],
                 requested=r[7],
@@ -356,6 +369,7 @@ class FeederBLEProtocol:
         self.dropped_after: Optional[float] = None  # seconds after link-up
         self._expected_disconnect = False
         self._last_heartbeat_sent_at: Optional[float] = None
+        self._last_time_sync_sent_at: Optional[float] = None
         self._verification_result: Optional[bool] = None
         self._verification_event = asyncio.Event()
         self.last_time_sync: Optional[datetime] = None
@@ -367,7 +381,8 @@ class FeederBLEProtocol:
         # Device state decoded from every notification (pushed or requested),
         # and when each command was last seen (time.monotonic()).
         self.last_state: dict = {}
-        self.last_seen: dict = {}
+        self.last_seen: dict = {}  # command -> time.monotonic() of its last decoded fields
+        self.last_fields: dict = {}  # command -> the fields its last frame decoded
         self._waiters: list = []  # (frozenset of command codes, Future, match or None)
         self._state_listeners: list = []  # callables taking the decoded state fields
         self._record_listeners: list = []  # callables taking a list of new FeedRecords
@@ -481,7 +496,7 @@ class FeederBLEProtocol:
                 result["records"] = records
                 result["feed_records"] = [r.as_dict() for r in records]
         elif cmd == "0D" and len(d) >= 1:
-            result["child_lock"] = d[0]
+            result["child_lock"] = d[0] == 1
             result["child_lock_text"] = "LOCKED" if d[0] == 1 else "UNLOCKED"
         elif cmd == "0E" and len(d) >= 1:
             source = PowerSource.from_code(d[0])
@@ -491,7 +506,7 @@ class FeederBLEProtocol:
         elif cmd == "11":
             result["feed_plan_slots"] = _decode_schedule(d)
         elif cmd == "12" and len(d) >= 1:
-            result["prompt_sound"] = d[0]
+            result["prompt_sound"] = d[0] == 1
             result["prompt_sound_text"] = "ON" if d[0] == 1 else "OFF"
         elif cmd in _BOOL_COMMANDS and len(d) >= 1:
             result[_BOOL_COMMANDS[cmd]] = bool(d[0])
@@ -539,16 +554,22 @@ class FeederBLEProtocol:
         while self._rx_buffer:
             buf = self._rx_buffer
             if buf[0] != FRAME_HEADER_RX:
+                start = buf.find(bytes([FRAME_HEADER_RX]), 1)
+                junk = len(buf) if start < 0 else start
                 _LOGGER.debug(
                     "[%s] Dropping data that is not a frame: %s",
                     self.device_address,
-                    buf.hex().upper(),
+                    buf[:junk].hex().upper(),
                 )
-                buf.clear()
-                break
+                del buf[:junk]
+                continue
             if len(buf) < 3 or len(buf) < buf[2] + 5:
                 break  # wait for the rest of the frame
             size = buf[2] + 5
+            if buf[size - 1] != FRAME_FOOTER:
+                # Not a frame after all (e.g. EB inside junk): look for the next one.
+                del buf[:1]
+                continue
             frame = bytes(buf[:size])
             del buf[:size]
             self._rx_started = now
@@ -566,13 +587,22 @@ class FeederBLEProtocol:
                 decoded["error"],
             )
             return
-        self.last_seen[code] = now
         fields = {k: v for k, v in decoded.items() if k not in _FRAME_KEYS}
+        if fields:
+            self.last_seen[code] = now
+            self.last_fields[code] = fields
         self.last_state.update(fields)
         if decoded.get("records"):
             self._add_feed_records(decoded["records"])
         for codes, fut, match in list(self._waiters):
-            if code in codes and not fut.done() and (match is None or match(decoded)):
+            if code not in codes or fut.done():
+                continue
+            try:
+                matched = match is None or match(decoded)
+            except Exception:
+                _LOGGER.exception("[%s] Reply matcher failed", self.device_address)
+                continue
+            if matched:
                 fut.set_result(decoded)
         if fields:
             for listener in list(self._state_listeners):
@@ -588,9 +618,13 @@ class FeederBLEProtocol:
             self._verification_event.set()
         elif code == "05":
             # The feeder asks for the time (e.g. after a power outage); the app
-            # answers at once (BleSyncTimeCodec.handlerController).
-            _LOGGER.debug("[%s] Device requested time sync", self.device_address)
-            self._spawn(self.send_sync_time())
+            # answers at once.
+            sent_at = self._last_time_sync_sent_at
+            if sent_at is not None and now - sent_at < TIME_SYNC_ECHO_WINDOW_S:
+                _LOGGER.debug("[%s] Time sync acknowledged", self.device_address)
+            else:
+                _LOGGER.debug("[%s] Device requested time sync", self.device_address)
+                self._spawn(self.send_sync_time())
         elif code == "03":
             # The feeder answers each of *our* heartbeats with EB 03 00 00 AE;
             # echoing that would ping-pong forever, so only echo its own pings.
@@ -709,7 +743,7 @@ class FeederBLEProtocol:
                 return False
             try:
                 if attempt > 1:
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(NOTIFY_RETRY_DELAY_S)
                 await self.client.start_notify(
                     self.notify_characteristic, self.notification_handler
                 )
@@ -974,6 +1008,7 @@ class FeederBLEProtocol:
         if client is not self.client:
             return  # a client we already replaced
         now = time.monotonic()
+        self._fail_waiters(f"connection to {self.device_address} closed")
         if self._expected_disconnect:
             _LOGGER.debug("[%s] BLE link closed", self.device_address)
             return
@@ -999,17 +1034,25 @@ class FeederBLEProtocol:
             since_connect,
             since_rx,
         )
+        self.session_ready = False  # listeners were told; disconnect() must not repeat it
 
     # ------------------------------------------------------------------
     # Outgoing commands
     # ------------------------------------------------------------------
 
+    def _fail_waiters(self, reason: str) -> None:
+        """Release every pending request: its reply can no longer arrive."""
+        for _, fut, _ in list(self._waiters):
+            if not fut.done():
+                fut.set_exception(FeederNotConnectedError(reason))
+                fut.exception()  # awaiting it still raises; no "never retrieved" warning
+
     async def write(self, command: bytes) -> None:
         """Write one encoded frame.
 
-        Raises FeederNotConnectedError when there is no link (after one
-        reconnect attempt in standalone mode) and FeederWriteError when the
-        GATT write fails.
+        Raises FeederNotConnectedError when there is no link (reconnecting,
+        with verification, is ``FeederDevice``'s job) and FeederWriteError
+        when the GATT write fails.
         """
         if not await self._ensure_connected():
             raise FeederNotConnectedError(f"not connected to {self.device_address}")
@@ -1064,6 +1107,7 @@ class FeederBLEProtocol:
             dt = self.clock()
         data = bytes([dt.year % 100, dt.month, dt.day, dt.hour, dt.minute, dt.second])
         _LOGGER.debug("[%s] Sync time to %s", self.device_address, dt)
+        self._last_time_sync_sent_at = time.monotonic()
         await self.send_command(CMD_SYNC_TIME, data)
         self.last_time_sync = dt
         return dt
@@ -1090,26 +1134,13 @@ class FeederBLEProtocol:
             return False
 
     async def _ensure_connected(self) -> bool:
-        """Ensure connection is still active.
+        """True while the link is up.
 
-        When ``_managed_connection`` is True (integration supplied a
-        connection factory), we never create a raw ``BleakClient`` here —
-        just report the drop and let the higher-level code reconnect via
-        the factory (which includes verification, adapter selection, etc.).
+        Never reconnects: a raw reconnect would skip the verification code,
+        and the feeder drops unverified links.  ``FeederDevice`` reconnects
+        with a full session (or through the integration's connection factory).
         """
         if self.client and self.client.is_connected:
             return True
-
-        if self._managed_connection:
-            _LOGGER.debug(
-                "[%s] Connection lost (externally managed — not auto-reconnecting)",
-                self.device_address,
-            )
-            return False
-
-        _LOGGER.debug("[%s] Connection lost, attempting reconnect", self.device_address)
-        result = await self.connect()
-        _LOGGER.debug(
-            "[%s] Reconnect %s", self.device_address, "succeeded" if result else "failed"
-        )
-        return result
+        _LOGGER.debug("[%s] Connection lost", self.device_address)
+        return False
