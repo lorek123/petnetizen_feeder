@@ -1,6 +1,5 @@
 """Minimal tests so CI passes; extend with real BLE tests when needed."""
 
-import pytest
 
 from petnetizen_feeder import FeederDevice, FeedSchedule, Weekday
 
