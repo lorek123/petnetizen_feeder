@@ -18,7 +18,6 @@ import asyncio
 import logging
 import sys
 import time
-from datetime import datetime
 
 from petnetizen_feeder import FeederDevice, discover_feeders
 from petnetizen_feeder.protocol import (
@@ -26,13 +25,7 @@ from petnetizen_feeder.protocol import (
     FeederBLEProtocol,
     CMD_QUERY_NAME_VERSION,
     CMD_QUERY_FEEDER_PLAN,
-    CMD_SET_FAMILY_ID,
-    CMD_FEEDING_STATUS,
-    CMD_FAULT,
-    CMD_CHILD_LOCK,
-    CMD_REMINDER_TONE,
 )
-from bleak import BleakClient
 
 logging.basicConfig(
     level=logging.DEBUG,
