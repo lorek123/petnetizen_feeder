@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Nothing yet.
+
+## [0.12.0] - 2026-12-19
+
 ### Changed
 
 - **`query_schedule()` returns `None` when the feeder does not answer** (it returned `[]`, which
