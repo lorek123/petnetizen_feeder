@@ -49,9 +49,12 @@ async def main() -> None:
 
         # Read schedule (may be empty if not yet parsed from response)
         schedules = await feeder.query_schedule()
-        print(f"Schedule entries: {len(schedules)}")
-        for i, s in enumerate(schedules):
-            print(f"  [{i}] {s}")
+        if schedules is None:
+            print("Schedule: no answer from the feeder")
+        else:
+            print(f"Schedule entries: {len(schedules)}")
+            for i, s in enumerate(schedules):
+                print(f"  [{i}] {s}")
 
         # Sync device time to host
         await feeder.sync_time()

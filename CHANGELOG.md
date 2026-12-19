@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Nothing yet.
+### Changed
+
+- **`query_schedule()` returns `None` when the feeder does not answer** (it returned `[]`, which
+  looked like an empty schedule; writing that back would erase the feeder's real plan). An empty
+  list now always means the feeder reported no feedings.
+
+### Fixed
+
+- `get_do_not_disturb()` no longer fills in 22:00 / 08:00 when a reply lacks the times; it returns
+  `None` instead of guessing.
 
 ## [0.11.0] - 2026-11-10
 
