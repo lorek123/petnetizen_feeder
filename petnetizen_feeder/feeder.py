@@ -2,6 +2,14 @@
 Petnetizen Feeder BLE Device Controller
 
 Main library class for controlling feeder devices.
+
+Conventions:
+
+* Getters return ``None`` when the feeder did not report a value; never a
+  guessed default.
+* Setters raise ``FeederError`` (a ``RuntimeError``) when the command could
+  not be sent, and return ``False`` only when the feeder answered that it
+  refused the change.
 """
 
 import asyncio
@@ -10,22 +18,25 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, List, Dict, Optional
+
+from .models import ModelFeatures
 from .protocol import (
     FeederBLEProtocol,
     discover_feeders,  # noqa: F401 (re-exported via __init__)
-    CMD_FEEDING,
-    CMD_SET_FEEDER_PLAN,
+    CMD_AUTO_LOCK,
+    CMD_ATMOSPHERE_LIGHT,
     CMD_CHILD_LOCK,
+    CMD_CONTROL_LED,
+    CMD_DO_NOT_DISTURB,
+    CMD_DO_NOT_DISTURB_STATUS,
+    CMD_FEEDING,
+    CMD_FEEDING_STATUS,
+    CMD_LONG_RING,
+    CMD_MANUAL_FEED_RESULT,
     CMD_REMINDER_TONE,
+    CMD_RESTORE_FACTORY,
+    CMD_SET_FEEDER_PLAN,
     DEFAULT_VERIFICATION_CODE,
-    CP01B_ROTATION_MODE,
-    CP01B_PLAYBACK_FREQ,
-    CP01B_SOUND_EFFECT,
-    CP01B_OPERATION_MODE,
-    CP01B_VOLUME,
-    CP01B_AUTO_COUNTDOWN,
-    CP01B_PROMPT_SOUND,
-    CP01B_FUN_MODE,
     TC02_OPERATION_MODE,
     TC02_ROTATION_MODE,
     TC02_COLOR_RGB,
@@ -35,6 +46,24 @@ from .protocol import (
     TC02_PLAYBACK_FREQ,
     TC02_VOLUME,
     TC02_AUTO_COUNTDOWN,
+)
+from .types import (
+    DndSettings,
+    FaultFlags,
+    FeederError,
+    FeederNotConnectedError,
+    FeederState,
+    FeederUnsupportedError,
+    FeedingStatus,
+    FeedOutcome,
+    FeedRecord,
+    FeedResult,
+    MAX_PORTIONS,
+    MAX_SCHEDULE_SLOTS,
+    PowerSource,
+    ScheduleSlot,
+    WEEKDAY_BITS,
+    WEEKDAY_ORDER,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -53,9 +82,19 @@ LINK_SETTLE_S = 1.0
 # status, fault, child lock, prompt sound, power source, LED and auto-lock.
 STATE_MAX_AGE_S = 30.0
 
-# A query the feeder left unanswered (e.g. do-not-disturb on firmware without
-# it) is not re-sent for this long within the same session; callers get None.
+# A query the feeder left unanswered this many times in a row (e.g.
+# do-not-disturb on firmware without it) is not re-sent for UNANSWERED_RETRY_S
+# within the same session; callers get None.  One miss is not enough: the
+# feeder may just have been busy dispensing.
+UNANSWERED_LIMIT = 2
 UNANSWERED_RETRY_S = 600.0
+
+# How long a setter waits for the feeder to echo the command (no fixed sleeps).
+SET_REPLY_TIMEOUT_S = 1.0
+
+# Manual feed: wait this long for the acknowledgement, then for the result.
+FEED_ACK_TIMEOUT_S = 3.0
+FEED_RESULT_TIMEOUT_S = 15.0
 
 # Attempts per connect()/ensure_connected() call.
 CONNECT_ATTEMPTS = 3
@@ -63,18 +102,29 @@ CONNECT_ATTEMPTS = 3
 # Pause after dropping a stale client so an ESP32 proxy can free the slot.
 STALE_RELEASE_DELAY_S = 2.0
 
+# Models whose app entry uses another frame format and command table.
+UNSUPPORTED_DEVICE_TYPES = ("f14b", "cp01b")
+
 _VERIFICATION_REJECTED = "verification code rejected by feeder"
 
 # Weekday bitmask values (from FeedInfo.Companion.getWeekValue)
-WEEKDAY_BITMASK = {
-    "sun": 1,
-    "mon": 2,
-    "tue": 4,
-    "wed": 8,
-    "thu": 16,
-    "fri": 32,
-    "sat": 64,
-}
+WEEKDAY_BITMASK = WEEKDAY_BITS
+
+
+def _parse_hhmm(value: str, what: str) -> tuple:
+    try:
+        hour, minute = (int(x) for x in value.split(":"))
+    except (AttributeError, ValueError):
+        raise ValueError(f"{what} must be HH:MM, got {value!r}") from None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"{what} out of range: {value!r}")
+    return hour, minute
+
+
+def _check_byte(value: int, what: str, low: int = 0, high: int = 255) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+        raise ValueError(f"{what} must be an integer {low}-{high}, got {value!r}")
+    return value
 
 
 class Weekday:
@@ -94,39 +144,42 @@ class Weekday:
 
 
 class FeedSchedule:
-    """Represents a single feed schedule entry"""
+    """A single feed schedule entry, validated on creation."""
 
     def __init__(
         self, weekdays: List[str], time: str, portions: int, enabled: bool = True
     ):
         """
         Args:
-            weekdays: List of weekday names (e.g., ["mon", "wed", "fri"])
+            weekdays: List of weekday names (e.g., ["mon", "wed", "fri"]); may be
+                empty (the slot never fires).
             time: Time in HH:MM format (e.g., "08:00")
             portions: Number of portions to feed (1-15)
             enabled: Whether this schedule is enabled
+
+        Raises:
+            ValueError: on an unknown weekday, a bad time or portions out of range.
         """
-        self.weekdays = weekdays
+        if isinstance(weekdays, str):
+            raise ValueError("weekdays must be a list of day names, not a string")
+        days = [str(day).lower() for day in weekdays]
+        unknown = [day for day in days if day not in WEEKDAY_BITS]
+        if unknown:
+            raise ValueError(f"unknown weekday(s) {unknown}; use {list(WEEKDAY_ORDER)}")
+        _parse_hhmm(time, "time")
+        _check_byte(portions, "portions", 1, MAX_PORTIONS)
+        self.weekdays = [day for day in WEEKDAY_ORDER if day in days]
         self.time = time
         self.portions = portions
         self.enabled = enabled
 
     def to_bytes(self) -> bytes:
-        """Convert schedule to protocol format"""
-        # Calculate week bitmask
+        """Convert schedule to protocol format: week, hour, minute, portions, enabled."""
         week_value = 0
         for day in self.weekdays:
-            day_lower = day.lower()
-            if day_lower in WEEKDAY_BITMASK:
-                week_value |= WEEKDAY_BITMASK[day_lower]
-
-        # Parse time
-        hour, minute = map(int, self.time.split(":"))
-
-        # Format: week(1 hex) + hour(1 hex) + minute(1 hex) + count(1 hex) + enabled(1 hex)
-        return bytes(
-            [week_value, hour, minute, self.portions, 1 if self.enabled else 0]
-        )
+            week_value |= WEEKDAY_BITS[day]
+        hour, minute = _parse_hhmm(self.time, "time")
+        return bytes([week_value, hour, minute, self.portions, 1 if self.enabled else 0])
 
 
 class FeederDevice:
@@ -157,7 +210,8 @@ class FeederDevice:
         Args:
             address: BLE device address (e.g., "E6:C0:07:09:A3:D3")
             verification_code: Verification code (default: "00000000")
-            device_type: Optional "standard", "jk", or "ali" (auto-detected from name if not set)
+            device_type: "standard" (default), "jk", "ali", "tc02", ...; use
+                ``detect_device_type(advertised_name)`` to pick it.
             connection_factory: Optional async callable returning a connected BleakClient.
                 When provided (e.g. from Home Assistant via ``establish_connection``),
                 reconnection uses this factory instead of creating a raw ``BleakClient``.
@@ -179,8 +233,23 @@ class FeederDevice:
         self._heartbeat_task: Optional[asyncio.Task] = None  # type: ignore[type-arg]
         # Liveness probe; the feeder does not need it to keep an idle link.
         self._heartbeat_interval: int = 20
-        # Query codes -> when the feeder last left them unanswered.
-        self._unanswered: Dict[tuple, float] = {}
+        # Query codes -> (consecutive misses, when the last one happened).
+        self._unanswered: Dict[tuple, tuple] = {}
+
+    @property
+    def device_type(self) -> str:
+        """Protocol variant in use ("standard", "jk", "ali", "tc02", ...)."""
+        return self._protocol.device_type
+
+    @property
+    def connected_at(self) -> Optional[float]:
+        """``time.monotonic()`` when the current link came up, or None."""
+        return self._protocol.connected_at
+
+    @property
+    def last_time_sync(self) -> Optional[datetime]:
+        """The time last written to the feeder clock (local, naive), or None."""
+        return self._protocol.last_time_sync
 
     async def connect(self, ble_client: Optional[Any] = None) -> bool:
         """
@@ -193,15 +262,23 @@ class FeederDevice:
                         direct BleakClient) is used, with up to ``CONNECT_ATTEMPTS`` attempts.
 
         Returns:
-            True if connection successful, False otherwise
+            True if connection successful, False otherwise (see ``last_error``).
+
+        Raises:
+            FeederUnsupportedError: the model uses a protocol this library
+                does not implement (DU-F14B, DU-CP01B).
         """
+        if self._protocol.device_type in UNSUPPORTED_DEVICE_TYPES:
+            raise FeederUnsupportedError(
+                f"{self._protocol.device_type} feeders use a different protocol"
+            )
         _LOGGER.debug("Connecting to feeder %s", self.address)
         if ble_client is not None:
             ok = await self._open_session(ble_client)
         else:
             ok = await self._open_session_with_retries()
         if not ok:
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "Failed to connect to feeder %s: %s",
                 self.address,
                 self._protocol.last_error or "unknown error",
@@ -209,7 +286,8 @@ class FeederDevice:
             return False
         self._connected = True
         self._start_heartbeat()
-        _LOGGER.info("Connected to feeder %s", self.address)
+        _LOGGER.debug("Connected to feeder %s", self.address)
+        self._protocol._notify_connection(True)
         return True
 
     async def reconnect(self, ble_client: Optional[Any] = None) -> bool:
@@ -221,7 +299,7 @@ class FeederDevice:
         """
         ok = await self._reconnect_once(ble_client)
         if not ok:
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "Failed to reconnect to feeder %s: %s",
                 self.address,
                 self._protocol.last_error or "unknown error",
@@ -248,7 +326,8 @@ class FeederDevice:
             )
             return False
         self._start_heartbeat()
-        _LOGGER.info("Reconnected to feeder %s", self.address)
+        _LOGGER.debug("Reconnected to feeder %s", self.address)
+        self._protocol._notify_connection(True)
         return True
 
     async def _open_session_with_retries(self) -> bool:
@@ -340,9 +419,12 @@ class FeederDevice:
         """Disconnect from the device"""
         _LOGGER.debug("Disconnecting from feeder %s", self.address)
         self._cancel_heartbeat()
+        was_connected = self._connected
         await self._protocol.disconnect()
         self._connected = False
-        _LOGGER.info("Disconnected from feeder %s", self.address)
+        _LOGGER.debug("Disconnected from feeder %s", self.address)
+        if was_connected:
+            self._protocol._notify_connection(False)
 
     # ------------------------------------------------------------------
     # Heartbeat
@@ -409,7 +491,7 @@ class FeederDevice:
         async with self._reconnect_lock:
             if self.is_connected:
                 return True
-            _LOGGER.info("Feeder %s disconnected, attempting reconnect", self.address)
+            _LOGGER.debug("Feeder %s disconnected, attempting reconnect", self.address)
             # Cancel the heartbeat before touching the connection so no
             # writes race with the slot-release / new-connect flow.
             self._cancel_heartbeat()
@@ -438,7 +520,7 @@ class FeederDevice:
                     self.address,
                     self._protocol.last_error,
                 )
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "Reconnection to feeder %s failed after %d attempt(s): %s",
                 self.address,
                 attempt,
@@ -472,249 +554,183 @@ class FeederDevice:
             self._protocol.client = None
         await asyncio.sleep(STALE_RELEASE_DELAY_S)
 
-    async def feed(self, portions: int = 1, *, fast: bool = True) -> bool:
-        """
-        Trigger manual feed with specified number of portions.
+    # ------------------------------------------------------------------
+    # Writes
+    # ------------------------------------------------------------------
 
-        Args:
-            portions: Number of portions to feed (1-15, typically 1-3)
-            fast: If True (default), skip pre-queries (fault, child lock, feeding status)
-                  for a quicker response. Set False to check device state before feeding.
-
-        Returns:
-            True if feed command was acknowledged, False otherwise
-
-        Raises:
-            RuntimeError: If not connected
-        """
+    async def _require_link(self) -> None:
         if not self._connected:
-            raise RuntimeError("Not connected to device. Call connect() first.")
-
+            raise FeederNotConnectedError("Not connected to device. Call connect() first.")
         if not await self.ensure_connected():
-            raise RuntimeError("Connection lost. Please reconnect.")
+            raise FeederNotConnectedError(
+                f"Connection to {self.address} lost: {self.last_error or 'unknown error'}"
+            )
 
-        _LOGGER.debug("Feeding %d portion(s) (fast=%s)", portions, fast)
+    async def _write_setting(
+        self,
+        cmd: str,
+        data: bytes,
+        what: str,
+        refused: Optional[Callable[[dict], bool]] = None,
+    ) -> bool:
+        """Write a setting and wait briefly for the feeder's echo.
 
-        if not fast:
-            await self._protocol.query_fault()
-            await asyncio.sleep(0.5)
-            await self._protocol.query_child_lock()
-            await asyncio.sleep(0.5)
-            await self._protocol.query_feeding_status()
-            await asyncio.sleep(0.5)
+        Raises FeederError if it could not be sent.  Returns False only when
+        the echo says the feeder refused it (``refused(reply)``); a missing
+        echo is not a failure (not every firmware echoes every command).
+        """
+        await self._require_link()
+        protocol = self._protocol
+        reply = await protocol.request(
+            lambda: protocol.send_command(cmd, data), (cmd,), SET_REPLY_TIMEOUT_S
+        )
+        if reply is None:
+            _LOGGER.debug("%s sent to %s (not echoed)", what, self.address)
+            return True
+        if refused is not None and refused(reply):
+            _LOGGER.debug("%s refused by %s: %s", what, self.address, reply.get("raw"))
+            return False
+        _LOGGER.debug("%s confirmed by %s", what, self.address)
+        return True
 
-        command = self._protocol.encode_command(
-            CMD_FEEDING, length=1, action_hex=f"{portions:02X}"
+    async def _write_bool(self, cmd: str, enabled: bool, what: str) -> bool:
+        return await self._write_setting(
+            cmd, bytes([1 if enabled else 0]), f"{what}={'on' if enabled else 'off'}"
         )
 
-        self._protocol.clear_notifications()
-        notification_count_before = len(self._protocol.received_data)
+    async def feed(self, portions: int = 1, *, fast: bool = True) -> FeedResult:
+        """
+        Dispense ``portions`` (1-15) now and report what happened.
 
+        Waits for the feeder's acknowledgement and then for its feed report
+        (or a feeding status of done/failed).  The result is truthy when the
+        feed was accepted and did not fail; see ``FeedResult.outcome`` and
+        ``FeedResult.record`` (dispensed vs. requested portions, fault bits).
+
+        Args:
+            portions: Number of portions (1-15).
+            fast: Kept for compatibility; pre-queries are no longer made.
+
+        Raises:
+            ValueError: portions out of range.
+            FeederError: the command could not be sent.
+        """
+        _check_byte(portions, "portions", 1, MAX_PORTIONS)
+        await self._require_link()
+        protocol = self._protocol
+        known = set(protocol._feed_records)
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future = loop.create_future()
+
+        def completion(decoded: dict) -> bool:
+            if decoded.get("command") == CMD_MANUAL_FEED_RESULT:
+                return any(r.key not in known for r in decoded.get("records", ()))
+            return decoded.get("feeding_status") in (2, 3)  # done / failed
+
+        # Register the completion waiter before sending: the report can arrive
+        # right after the acknowledgement.
+        protocol._waiters.append(
+            (frozenset((CMD_MANUAL_FEED_RESULT, CMD_FEEDING_STATUS)), done, completion)
+        )
         try:
-            await self._protocol.client.write_gatt_char(
-                self._protocol.write_uuid, command, response=False
+            _LOGGER.debug("Feeding %d portion(s)", portions)
+            ack = await protocol.request(
+                lambda: protocol.send_command(CMD_FEEDING, bytes([portions])),
+                (CMD_FEEDING,),
+                FEED_ACK_TIMEOUT_S,
             )
-            _LOGGER.debug("Feed command sent, waiting for response")
+            if ack is None and not done.done():
+                return FeedResult(FeedOutcome.NO_RESPONSE, portions)
+            if ack is not None and ack.get("feed_response") == 0:
+                return FeedResult(FeedOutcome.REJECTED, portions)
+            try:
+                result = await asyncio.wait_for(asyncio.shield(done), FEED_RESULT_TIMEOUT_S)
+            except TimeoutError:
+                return FeedResult(FeedOutcome.ACKNOWLEDGED, portions)
+        finally:
+            protocol._waiters[:] = [w for w in protocol._waiters if w[1] is not done]
+            if not done.done():
+                done.cancel()
 
-            feed_triggered = False
-            for _ in range(40):  # Wait up to 10 seconds
-                await asyncio.sleep(0.25)
-                if len(self._protocol.received_data) > notification_count_before:
-                    new_notifications = self._protocol.received_data[
-                        notification_count_before:
-                    ]
-                    for data in new_notifications:
-                        decoded = self._protocol.decode_notification(data)
-                        cmd = decoded.get("command", "")
-
-                        if cmd == "08":
-                            feed_triggered = True
-                            _LOGGER.debug("Feed acknowledged by device")
-                        elif cmd == "0C":
-                            _LOGGER.info("Feed completed (%d portions)", portions)
-                            return True
-
-            if feed_triggered:
-                _LOGGER.info(
-                    "Feed triggered but no completion result within 10s (%d portions)",
-                    portions,
-                )
-            else:
-                _LOGGER.warning(
-                    "No feed response from device within 10s (%d portions)",
-                    portions,
-                )
-            return feed_triggered
-        except Exception as e:
-            raise RuntimeError(f"Failed to send feed command: {e}") from e
+        records = [r for r in result.get("records", ()) if r.key not in known]
+        if records:
+            record = max(records, key=lambda r: r.time)
+            outcome = FeedOutcome.DISPENSED if record.success else FeedOutcome.FAILED
+            return FeedResult(outcome, portions, record)
+        failed = result.get("feeding_status") == 3
+        return FeedResult(FeedOutcome.FAILED if failed else FeedOutcome.DISPENSED, portions)
 
     async def set_schedule(self, schedules: List[FeedSchedule]) -> bool:
         """
-        Set feed schedule.
+        Replace the feed schedule (at most 10 slots).
 
-        Args:
-            schedules: List of FeedSchedule objects
-
-        Returns:
-            True if command was sent successfully
+        Returns False if the feeder refused it.
 
         Raises:
-            RuntimeError: If not connected
+            ValueError: more than 10 slots.
+            FeederError: the command could not be sent.
         """
-        if not self._connected:
-            raise RuntimeError("Not connected to device. Call connect() first.")
-
-        if not await self.ensure_connected():
-            raise RuntimeError("Connection lost. Please reconnect.")
-
-        _LOGGER.debug("Setting schedule with %d slot(s)", len(schedules))
-
-        schedule_data = bytearray()
-        for schedule in schedules:
-            schedule_data.extend(schedule.to_bytes())
-
-        command = self._protocol.encode_command(
+        if len(schedules) > MAX_SCHEDULE_SLOTS:
+            raise ValueError(f"at most {MAX_SCHEDULE_SLOTS} schedule slots, got {len(schedules)}")
+        data = b"".join(schedule.to_bytes() for schedule in schedules)
+        return await self._write_setting(
             CMD_SET_FEEDER_PLAN,
-            length=len(schedule_data),
-            action_hex=schedule_data.hex().upper(),
+            data,
+            f"schedule ({len(schedules)} slots)",
+            refused=lambda reply: reply.get("feed_plan_set") is False,
         )
-
-        try:
-            await self._protocol.client.write_gatt_char(
-                self._protocol.write_uuid, command, response=False
-            )
-            await asyncio.sleep(1)
-            _LOGGER.info("Schedule set (%d slots)", len(schedules))
-            return True
-        except Exception as e:
-            raise RuntimeError(f"Failed to set schedule: {e}") from e
 
     async def set_child_lock(self, locked: bool) -> bool:
-        """
-        Set child lock state.
-
-        Args:
-            locked: True to lock, False to unlock
-
-        Returns:
-            True if command was sent successfully
-
-        Raises:
-            RuntimeError: If not connected
-        """
-        if not self._connected:
-            raise RuntimeError("Not connected to device. Call connect() first.")
-
-        if not await self.ensure_connected():
-            raise RuntimeError("Connection lost. Please reconnect.")
-
-        _LOGGER.debug("Setting child lock to %s", locked)
-
-        value = "01" if locked else "00"
-        command = self._protocol.encode_command(
-            CMD_CHILD_LOCK, length=1, action_hex=value
-        )
-
-        try:
-            await self._protocol.client.write_gatt_char(
-                self._protocol.write_uuid, command, response=False
-            )
-            await asyncio.sleep(1)
-            _LOGGER.info("Child lock set to %s", "locked" if locked else "unlocked")
-            return True
-        except Exception as e:
-            raise RuntimeError(f"Failed to set child lock: {e}") from e
+        """Lock or unlock the buttons."""
+        return await self._write_bool(CMD_CHILD_LOCK, locked, "child lock")
 
     async def set_sound(self, enabled: bool) -> bool:
-        """
-        Set reminder tone/sound state.
+        """Turn the prompt sound (reminder tone) on or off."""
+        return await self._write_bool(CMD_REMINDER_TONE, enabled, "prompt sound")
 
-        Args:
-            enabled: True to enable sound, False to disable
+    async def set_led(self, enabled: bool) -> bool:
+        """Set LED indicator on/off."""
+        return await self._write_bool(CMD_CONTROL_LED, enabled, "LED")
 
-        Returns:
-            True if command was sent successfully
+    async def set_auto_lock(self, enabled: bool) -> bool:
+        """Set auto-lock on/off."""
+        return await self._write_bool(CMD_AUTO_LOCK, enabled, "auto-lock")
 
-        Raises:
-            RuntimeError: If not connected
-        """
-        if not self._connected:
-            raise RuntimeError("Not connected to device. Call connect() first.")
+    async def set_atmosphere_light(self, enabled: bool) -> bool:
+        """Set atmosphere light on/off."""
+        return await self._write_bool(CMD_ATMOSPHERE_LIGHT, enabled, "atmosphere light")
 
-        if not await self.ensure_connected():
-            raise RuntimeError("Connection lost. Please reconnect.")
+    async def set_long_ring(self, enabled: bool) -> bool:
+        """Set long ring / extended alarm tone on/off."""
+        return await self._write_bool(CMD_LONG_RING, enabled, "long ring")
 
-        _LOGGER.debug("Setting sound to %s", enabled)
-
-        value = "01" if enabled else "00"
-        command = self._protocol.encode_command(
-            CMD_REMINDER_TONE, length=1, action_hex=value
+    async def set_do_not_disturb(self, enabled: bool, start_time: str, end_time: str) -> bool:
+        """Set Do Not Disturb. ``start_time``/``end_time`` in HH:MM (both required)."""
+        sh, sm = _parse_hhmm(start_time, "start_time")
+        eh, em = _parse_hhmm(end_time, "end_time")
+        return await self._write_setting(
+            CMD_DO_NOT_DISTURB,
+            bytes([1 if enabled else 0, sh, sm, eh, em]),
+            f"do-not-disturb={enabled} {start_time}-{end_time}",
         )
 
-        try:
-            await self._protocol.client.write_gatt_char(
-                self._protocol.write_uuid, command, response=False
-            )
-            await asyncio.sleep(1)
-            _LOGGER.info("Sound set to %s", "on" if enabled else "off")
-            return True
-        except Exception as e:
-            raise RuntimeError(f"Failed to set sound: {e}") from e
+    async def factory_reset(self) -> bool:
+        """Send factory reset command."""
+        _LOGGER.warning("Sending factory reset to feeder %s", self.address)
+        return await self._write_setting(CMD_RESTORE_FACTORY, b"\x01", "factory reset")
 
-    async def query_schedule(self) -> Optional[List[Dict]]:
+    async def sync_time(self, dt: Optional[datetime] = None) -> datetime:
         """
-        Query current feed schedule.
+        Set the feeder clock (default: the ``clock`` passed at init).
 
-        Returns:
-            List of schedule dictionaries (empty when the feeder has no
-            feedings), or None if the feeder did not answer.  Do not treat
-            None as an empty schedule: writing that back would erase it.
-
-        Raises:
-            RuntimeError: If not connected
+        Returns the time written.  Raises FeederError if it could not be sent.
         """
-        _LOGGER.debug("Querying schedule")
-        decoded = await self._query_state(
-            self._protocol.query_feeder_plan,
-            "11",
-            timeout=4.0,
-            max_age=0,
-            skip_unanswered=False,
-        )
-        if decoded is None:
-            _LOGGER.warning("No response to schedule query within 4s")
-            return None
-        slots = decoded.get("feed_plan_slots") or []
-        _LOGGER.debug("Schedule received: %d slot(s)", len(slots))
-        return slots
+        await self._require_link()
+        return await self._protocol.send_sync_time(dt)
 
-    async def get_device_info(self) -> Dict:
-        """
-        Query device name and firmware version.
-
-        Returns:
-            Dict with "device_name", "device_version" (or empty strings if not available).
-        """
-        _LOGGER.debug("Querying device info")
-        decoded = await self._query_state(
-            self._protocol.query_name_version,
-            "00",
-            timeout=2.0,
-            max_age=float("inf"),
-            skip_unanswered=False,
-        )
-        result: Dict = {"device_name": "", "device_version": ""}
-        if decoded is None:
-            _LOGGER.warning("No device info response received within 2s")
-            return result
-        result["device_name"] = decoded.get("device_name", "") or ""
-        result["device_version"] = decoded.get("device_version", "") or ""
-        _LOGGER.debug(
-            "Device info: name=%s version=%s",
-            result["device_name"],
-            result["device_version"],
-        )
-        return result
+    # ------------------------------------------------------------------
+    # Reads
+    # ------------------------------------------------------------------
 
     async def _query_state(
         self,
@@ -729,13 +745,11 @@ class FeederDevice:
         Serves a value seen in this session within ``max_age`` seconds from
         cache; otherwise sends the query and returns as soon as the reply
         arrives (or None after ``timeout``).  With ``skip_unanswered``, a query
-        that went unanswered earlier in this session returns None without
-        being re-sent for ``UNANSWERED_RETRY_S``.
+        left unanswered ``UNANSWERED_LIMIT`` times in a row in this session
+        returns None without being re-sent for ``UNANSWERED_RETRY_S``.
+        A query that cannot be written returns None.
         """
-        if not self._connected:
-            raise RuntimeError("Not connected to device. Call connect() first.")
-        if not await self.ensure_connected():
-            raise RuntimeError("Connection lost. Please reconnect.")
+        await self._require_link()
         codes = (command_code,) if isinstance(command_code, str) else tuple(command_code)
         protocol = self._protocol
         now = time.monotonic()
@@ -744,100 +758,117 @@ class FeederDevice:
             seen = protocol.last_seen.get(code)
             if seen is not None and seen >= session_start and now - seen <= max_age:
                 return {**protocol.last_state, "command": code}
-        missed_at = self._unanswered.get(codes)
+        misses, missed_at = self._unanswered.get(codes, (0, 0.0))
+        if missed_at < session_start:
+            misses = 0
         if (
             skip_unanswered
-            and missed_at is not None
-            and missed_at >= session_start
+            and misses >= UNANSWERED_LIMIT
             and now - missed_at < UNANSWERED_RETRY_S
         ):
             return None
-        protocol.clear_notifications()
-        decoded = await protocol.request(query_func, codes, timeout)
+        try:
+            decoded = await protocol.request(query_func, codes, timeout)
+        except FeederError as exc:
+            _LOGGER.debug("Query %s to %s failed: %s", codes, self.address, exc)
+            return None
         if decoded is None:
-            self._unanswered[codes] = time.monotonic()
+            self._unanswered[codes] = (misses + 1, time.monotonic())
         else:
             self._unanswered.pop(codes, None)
         return decoded
 
-    async def _set_feature(self, log_msg: str, coro) -> bool:
-        """Connection-guard wrapper for protocol set commands."""
-        if not self._connected:
-            raise RuntimeError("Not connected to device. Call connect() first.")
-        if not await self.ensure_connected():
-            raise RuntimeError("Connection lost. Please reconnect.")
-        _LOGGER.debug(log_msg)
-        await coro
-        return True
+    async def query_schedule(self) -> Optional[List[Dict]]:
+        """
+        Query current feed schedule.
+
+        Returns:
+            List of schedule dictionaries (empty when the feeder has no
+            feedings), or None if the feeder did not answer.  Do not treat
+            None as an empty schedule: writing that back would erase it.
+        """
+        decoded = await self._query_state(
+            self._protocol.query_feeder_plan,
+            "11",
+            timeout=4.0,
+            max_age=0,
+            skip_unanswered=False,
+        )
+        if decoded is None or "feed_plan_slots" not in decoded:
+            _LOGGER.debug("No schedule from %s", self.address)
+            return None
+        return [dict(slot) for slot in decoded["feed_plan_slots"]]
+
+    async def get_device_info(self) -> Optional[Dict]:
+        """
+        Query device name and firmware version.
+
+        Returns:
+            Dict with the reported "device_name" and/or "device_version", or
+            None if the feeder did not answer.
+        """
+        decoded = await self._query_state(
+            self._protocol.query_name_version,
+            "00",
+            timeout=2.0,
+            max_age=float("inf"),
+            skip_unanswered=False,
+        )
+        if decoded is None:
+            return None
+        return {k: decoded[k] for k in ("device_name", "device_version") if decoded.get(k)}
 
     async def get_child_lock_status(self) -> Optional[bool]:
-        """
-        Query child lock status from the device.
-
-        Returns:
-            True if locked, False if unlocked, or None if query failed or no response.
-        """
+        """True if locked, False if unlocked, None if unknown."""
         decoded = await self._query_state(self._protocol.query_child_lock, "0D")
         if decoded is None or "child_lock" not in decoded:
-            _LOGGER.debug("No child lock response received within 1.5s")
             return None
-        locked = decoded["child_lock"] == 1
-        _LOGGER.debug("Child lock status: %s", "locked" if locked else "unlocked")
-        return locked
+        return decoded["child_lock"] == 1
 
     async def get_prompt_sound_status(self) -> Optional[bool]:
-        """
-        Query prompt sound / reminder tone status from the device.
-
-        Returns:
-            True if sound is on, False if off, or None if query failed or no response.
-        """
+        """True if the prompt sound is on, False if off, None if unknown."""
         decoded = await self._query_state(self._protocol.query_reminder_tone, "12")
         if decoded is None or "prompt_sound" not in decoded:
-            _LOGGER.debug("No prompt sound response received within 1.5s")
             return None
-        enabled = decoded["prompt_sound"] == 1
-        _LOGGER.debug("Prompt sound status: %s", "on" if enabled else "off")
-        return enabled
-
-    async def sync_time(self, dt: Optional[datetime] = None) -> None:
-        """
-        Sync device clock to the given time (default: now).
-
-        Args:
-            dt: Time to set on the device; defaults to the ``clock`` passed at init.
-        """
-        if not self._connected:
-            raise RuntimeError("Not connected to device. Call connect() first.")
-        _LOGGER.debug("Syncing time to %s", dt or "now")
-        await self._protocol.send_sync_time(dt)
+        return decoded["prompt_sound"] == 1
 
     async def get_fault_status(self) -> Optional[int]:
-        """Query device fault status. Returns fault code int (0 = no fault), or None."""
+        """Raw fault code (0 = no fault), or None. See ``get_fault()``."""
         decoded = await self._query_state(self._protocol.query_fault, "0A")
         if decoded is None or "fault_code" not in decoded:
-            _LOGGER.debug("No fault status response received within 1.5s")
             return None
-        _LOGGER.debug("Fault status: %s", decoded["fault_code"])
         return decoded["fault_code"]
 
-    async def get_power_mode(self) -> Optional[str]:
-        """Query power source. Returns "Battery", "DC Power", or None."""
+    async def get_fault(self) -> Optional[FaultFlags]:
+        """Fault bits, or None if unknown."""
+        code = await self.get_fault_status()
+        return None if code is None else FaultFlags.from_code(code)
+
+    async def get_power_source(self) -> Optional[PowerSource]:
+        """Battery, mains, or mains with backup batteries; None if unknown."""
         decoded = await self._query_state(self._protocol.query_power_mode, "0E")
-        if decoded is None or "power_mode" not in decoded:
-            _LOGGER.debug("No power source response received within 1.5s")
+        if decoded is None:
             return None
-        return decoded["power_mode"]
+        return decoded.get("power_source")
+
+    async def get_power_mode(self) -> Optional[str]:
+        """"Battery", "DC Power" or "DC Power + Battery", or None. See ``get_power_source()``."""
+        decoded = await self._query_state(self._protocol.query_power_mode, "0E")
+        if decoded is None:
+            return None
+        return decoded.get("power_mode")
+
+    async def get_feeding(self) -> Optional[FeedingStatus]:
+        """Current feeding status, or None if unknown."""
+        decoded = await self._query_state(self._protocol.query_feeding_status, "09")
+        if decoded is None or "feeding_status" not in decoded:
+            return None
+        return FeedingStatus.from_code(decoded["feeding_status"])
 
     async def get_feeding_status(self) -> Optional[str]:
-        """Query current feeding status. Returns 'idle', 'feeding', 'done', 'failed', or None."""
-        decoded = await self._query_state(self._protocol.query_feeding_status, "09")
-        if decoded is None or "feeding_status_text" not in decoded:
-            _LOGGER.debug("No feeding status response received within 1.5s")
-            return None
-        status = decoded["feeding_status_text"].lower()
-        _LOGGER.debug("Feeding status: %s", status)
-        return status
+        """'idle', 'feeding', 'done', 'failed', or None. See ``get_feeding()``."""
+        status = await self.get_feeding()
+        return None if status is None else status.value
 
     async def _get_switch_state(self, cmd_hex: str, key: str) -> Optional[bool]:
         """Read an on/off setting (pushed after connecting, else queried)."""
@@ -864,264 +895,179 @@ class FeederDevice:
         """Long ring on/off, or None if unknown."""
         return await self._get_switch_state("19", "long_ring")
 
-    async def set_led(self, enabled: bool) -> bool:
-        """Set LED indicator on/off."""
-        return await self._set_feature(
-            f"Setting LED to {enabled}", self._protocol.set_led(enabled)
-        )
+    async def get_dnd(self) -> Optional[DndSettings]:
+        """Do-not-disturb settings, or None if unknown.
 
-    async def set_auto_lock(self, enabled: bool) -> bool:
-        """Set auto-lock on/off."""
-        return await self._set_feature(
-            f"Setting auto-lock to {enabled}", self._protocol.set_auto_lock(enabled)
+        Asks for the status (17); if that carries no times, asks for the
+        setting (18).  Times stay None if the feeder does not report them.
+        """
+        decoded = await self._query_state(
+            self._protocol.query_do_not_disturb,
+            (CMD_DO_NOT_DISTURB_STATUS, CMD_DO_NOT_DISTURB),
         )
-
-    async def set_atmosphere_light(self, enabled: bool) -> bool:
-        """Set atmosphere light on/off."""
-        return await self._set_feature(
-            f"Setting atmosphere light to {enabled}",
-            self._protocol.set_atmosphere_light(enabled),
+        if decoded is None or "do_not_disturb" not in decoded:
+            return None
+        if "dnd_start" not in decoded:
+            setting = await self._query_state(
+                self._protocol.query_do_not_disturb_setting, CMD_DO_NOT_DISTURB
+            )
+            if setting is not None and "dnd_start" in setting:
+                decoded = setting
+        return DndSettings(
+            enabled=decoded["do_not_disturb"],
+            start_time=decoded.get("dnd_start"),
+            end_time=decoded.get("dnd_end"),
         )
-
-    async def factory_reset(self) -> bool:
-        """Send factory reset command."""
-        _LOGGER.warning("Sending factory reset to feeder %s", self.address)
-        return await self._set_feature("Factory reset", self._protocol.factory_reset())
 
     async def get_do_not_disturb(self) -> Optional[Dict]:
         """
-        Query Do Not Disturb settings.
-
-        Returns:
-            Dict with keys: enabled (bool), start_time (str HH:MM), end_time (str HH:MM),
-            or None if no response.
+        Do Not Disturb as {enabled, start_time, end_time}, or None if unknown or
+        if the feeder did not report the times. See ``get_dnd()``.
         """
-        decoded = await self._query_state(
-            self._protocol.query_do_not_disturb, ("17", "18")
-        )
-        if decoded is None or not {"do_not_disturb", "dnd_start", "dnd_end"} <= decoded.keys():
-            # Some feeder firmwares don't implement DND (cmd 0x17/0x18) — log at
-            # DEBUG only, since this fires every poll and is not actionable.
-            _LOGGER.debug(
-                "No DND response received within 1.5s (DND may not be supported by this firmware)"
-            )
+        dnd = await self.get_dnd()
+        if dnd is None or dnd.start_time is None or dnd.end_time is None:
             return None
-        result = {
-            "enabled": decoded["do_not_disturb"],
-            "start_time": decoded["dnd_start"],
-            "end_time": decoded["dnd_end"],
-        }
-        _LOGGER.debug("DND settings: %s", result)
-        return result
-
-    async def set_do_not_disturb(
-        self, enabled: bool, start_time: str = "22:00", end_time: str = "08:00"
-    ) -> bool:
-        """Set Do Not Disturb. start_time/end_time in HH:MM format."""
-        return await self._set_feature(
-            f"Setting DND to {enabled} ({start_time}–{end_time})",
-            self._protocol.set_do_not_disturb(enabled, start_time, end_time),
-        )
-
-    async def set_long_ring(self, enabled: bool) -> bool:
-        """Set long ring / extended alarm tone on/off."""
-        return await self._set_feature(
-            f"Setting long ring to {enabled}", self._protocol.set_long_ring(enabled)
-        )
+        return {"enabled": dnd.enabled, "start_time": dnd.start_time, "end_time": dnd.end_time}
 
     def get_last_feed_result(self) -> Optional[Dict]:
-        """Return last feed result from notifications, or None if no feed has completed."""
+        """Newest feed record (legacy dict shape), or None. See ``get_feed_records()``."""
         return self._protocol.last_feed_result
 
+    def get_feed_records(self) -> List[FeedRecord]:
+        """Every feed record the feeder reported since this object was created, newest first.
+
+        The feeder sends its recent history (manual and scheduled) after each
+        connection and a new record after each feed.
+        """
+        return self._protocol.feed_records
+
     async def get_battery_level(self) -> Optional[int]:
-        """Query battery level (0–100) via the feeding-status notification. Returns None if unsupported."""
-        decoded = await self._query_state(self._protocol.query_feeding_status, "09")
-        if decoded is None:
-            return None
-        return decoded.get("battery_level")
+        """Always None: no supported model reports a battery percentage."""
+        return None
+
+    async def refresh(self, features: Optional[ModelFeatures] = None) -> FeederState:
+        """
+        Read everything the model supports in one go.
+
+        Connects (or reconnects) once up front and raises
+        FeederNotConnectedError if that fails, instead of retrying for every
+        value.  Values the feeder pushed recently are not queried again.
+        With ``features`` (from ``model_features(name)``) only what the model
+        supports is queried; without it everything is tried.
+        """
+        await self._require_link()
+
+        def has(flag: str) -> bool:
+            return features is None or getattr(features, flag)
+
+        state = FeederState()
+        is_toy = features is not None and not features.dispenses_food
+        info = await self.get_device_info()
+        if info:
+            state.device_name = info.get("device_name")
+            state.firmware = info.get("device_version")
+        if not is_toy and self.device_type != "tc02":
+            schedule = await self.query_schedule()
+            if schedule is not None:
+                state.schedule = [
+                    ScheduleSlot(tuple(s["weekdays"]), s["time"], s["portions"], s["enabled"])
+                    for s in schedule
+                ]
+            state.feeding_status = await self.get_feeding()
+            state.fault = await self.get_fault()
+        if has("child_lock"):
+            state.child_lock = await self.get_child_lock_status()
+        if has("prompt_sound"):
+            state.prompt_sound = await self.get_prompt_sound_status()
+        if has("indicator_light"):
+            state.led = await self.get_led_status()
+        if has("auto_lock"):
+            state.auto_lock = await self.get_auto_lock_status()
+        if has("atmosphere_light"):
+            state.atmosphere_light = await self.get_atmosphere_light_status()
+        if has("power_source"):
+            state.power_source = await self.get_power_source()
+        if has("do_not_disturb"):
+            state.do_not_disturb = await self.get_dnd()
+        if features is None:
+            state.long_ring = await self.get_long_ring_status()
+        if self.device_type == "tc02":
+            state.toy = await self.get_tc02_state()
+        state.last_feed = self._protocol.last_feed_record
+        return state
 
     # ------------------------------------------------------------------
-    # CP01B (DU-CP01B interactive cat toy) accessors
-    # ------------------------------------------------------------------
-
-    async def get_cp01b_state(self) -> Dict:
-        """Query all CP01B DP values. Returns a dict of {state_key: value}."""
-        if not self._connected:
-            raise RuntimeError("Not connected to device. Call connect() first.")
-        if not await self.ensure_connected():
-            raise RuntimeError("Connection lost. Please reconnect.")
-        dp_map = [
-            (CP01B_ROTATION_MODE,  "rotation_mode"),
-            (CP01B_PLAYBACK_FREQ,  "playback_frequency"),
-            (CP01B_SOUND_EFFECT,   "sound_effect"),
-            (CP01B_OPERATION_MODE, "operation_mode"),
-            (CP01B_VOLUME,         "volume"),
-            (CP01B_AUTO_COUNTDOWN, "auto_mode_countdown"),
-            (CP01B_PROMPT_SOUND,   "cp01b_prompt_sound"),
-            (CP01B_FUN_MODE,       "fun_mode"),
-        ]
-        result: Dict = {}
-        for cmd, key in dp_map:
-            decoded = await self._query_state(
-                lambda c=cmd: self._protocol.query_cp01b_dp(c), cmd
-            )
-            if decoded is not None and key in decoded:
-                result[key] = decoded[key]
-        return result
-
-    async def set_cp01b_operation_mode(self, value: int) -> bool:
-        """Set CP01B operation mode (0–5)."""
-        return await self._set_feature(
-            f"CP01B operation_mode={value}",
-            self._protocol.set_cp01b_dp(CP01B_OPERATION_MODE, value),
-        )
-
-    async def set_cp01b_rotation_mode(self, value: int) -> bool:
-        """Set CP01B rotation mode."""
-        return await self._set_feature(
-            f"CP01B rotation_mode={value}",
-            self._protocol.set_cp01b_dp(CP01B_ROTATION_MODE, value),
-        )
-
-    async def set_cp01b_volume(self, value: int) -> bool:
-        """Set CP01B volume (0–100)."""
-        return await self._set_feature(
-            f"CP01B volume={value}",
-            self._protocol.set_cp01b_dp(CP01B_VOLUME, value),
-        )
-
-    async def set_cp01b_playback_frequency(self, value: int) -> bool:
-        """Set CP01B playback frequency."""
-        return await self._set_feature(
-            f"CP01B playback_freq={value}",
-            self._protocol.set_cp01b_dp(CP01B_PLAYBACK_FREQ, value),
-        )
-
-    async def set_cp01b_sound_effect(self, value: int) -> bool:
-        """Set CP01B sound effect."""
-        return await self._set_feature(
-            f"CP01B sound_effect={value}",
-            self._protocol.set_cp01b_dp(CP01B_SOUND_EFFECT, value),
-        )
-
-    async def set_cp01b_auto_mode_countdown(self, value: int) -> bool:
-        """Set CP01B auto-mode countdown (minutes)."""
-        return await self._set_feature(
-            f"CP01B auto_countdown={value}",
-            self._protocol.set_cp01b_dp(CP01B_AUTO_COUNTDOWN, value),
-        )
-
-    async def set_cp01b_prompt_sound(self, enabled: bool) -> bool:
-        """Set CP01B prompt sound on/off."""
-        return await self._set_feature(
-            f"CP01B prompt_sound={enabled}",
-            self._protocol.set_cp01b_dp(CP01B_PROMPT_SOUND, 1 if enabled else 0),
-        )
-
-    async def set_cp01b_fun_mode(self, value: int) -> bool:
-        """Set CP01B fun mode."""
-        return await self._set_feature(
-            f"CP01B fun_mode={value}",
-            self._protocol.set_cp01b_dp(CP01B_FUN_MODE, value),
-        )
-
-    # TC02 (Du-TC02 laser cat teaser) accessors
+    # TC02 (Du-TC02 laser cat teaser)
     # real_tags 50-59 per ble-device-type.json dpMappings
+    # ------------------------------------------------------------------
 
     async def get_tc02_state(self) -> Dict:
-        """Query all TC02 DP values. Returns a dict of {state_key: value}."""
+        """TC02 data points the toy reported, as {state_key: value}."""
         result: Dict = {}
-        dps = [
-            (TC02_OPERATION_MODE,  "tc02_operation_mode"),
-            (TC02_ROTATION_MODE,   "tc02_rotation_mode"),
-            (TC02_COLOR_RGB,       "tc02_color_r"),  # also populates tc02_color_g/b
-            (TC02_MOOD_LIGHT_MODE, "tc02_mood_light_mode"),
-            (TC02_LED_COLOR,       "tc02_led_color"),
-            (TC02_SOUND_EFFECT,    "tc02_sound_effect"),
-            (TC02_PLAYBACK_FREQ,   "tc02_playback_frequency"),
-            (TC02_VOLUME,          "tc02_volume"),
-            (TC02_AUTO_COUNTDOWN,  "tc02_auto_countdown_total"),
-        ]
-        for cmd, key in dps:
-            try:
-                await self._query_state(
-                    lambda c=cmd: self._protocol.query_tc02_dp(c), cmd
-                )
-                state = self._protocol.last_state or {}
-                if key in state:
-                    result[key] = state[key]
-                    if cmd == TC02_COLOR_RGB:
-                        for extra in ("tc02_color_g", "tc02_color_b"):
-                            if extra in state:
-                                result[extra] = state[extra]
-                    if cmd == TC02_AUTO_COUNTDOWN and "tc02_auto_countdown_remaining" in state:
-                        result["tc02_auto_countdown_remaining"] = state["tc02_auto_countdown_remaining"]
-            except Exception:
-                pass
+        keys = {
+            TC02_OPERATION_MODE: ("tc02_operation_mode",),
+            TC02_ROTATION_MODE: ("tc02_rotation_mode",),
+            TC02_COLOR_RGB: ("tc02_color_r", "tc02_color_g", "tc02_color_b"),
+            TC02_MOOD_LIGHT_MODE: ("tc02_mood_light_mode",),
+            TC02_LED_COLOR: ("tc02_led_color",),
+            TC02_SOUND_EFFECT: ("tc02_sound_effect",),
+            TC02_PLAYBACK_FREQ: ("tc02_playback_frequency",),
+            TC02_VOLUME: ("tc02_volume",),
+            TC02_AUTO_COUNTDOWN: ("tc02_auto_countdown_total", "tc02_auto_countdown_remaining"),
+        }
+        for cmd, names in keys.items():
+            decoded = await self._query_state(
+                lambda c=cmd: self._protocol.query_command(c), cmd
+            )
+            if decoded is not None:
+                result.update({k: decoded[k] for k in names if k in decoded})
         return result
 
+    async def _set_tc02(self, cmd: str, value: int, what: str, high: int = 255) -> bool:
+        _check_byte(value, what, 0, high)
+        return await self._write_setting(cmd, bytes([value]), f"TC02 {what}={value}")
+
     async def set_tc02_operation_mode(self, value: int) -> bool:
-        """Set TC02 operation mode (0–5)."""
-        return await self._set_feature(
-            f"TC02 operation_mode={value}",
-            self._protocol.set_tc02_dp(TC02_OPERATION_MODE, value),
-        )
+        """Set TC02 operation mode."""
+        return await self._set_tc02(TC02_OPERATION_MODE, value, "operation_mode")
 
     async def set_tc02_rotation_mode(self, value: int) -> bool:
-        """Set TC02 rotation mode (0–5)."""
-        return await self._set_feature(
-            f"TC02 rotation_mode={value}",
-            self._protocol.set_tc02_dp(TC02_ROTATION_MODE, value),
-        )
+        """Set TC02 rotation mode."""
+        return await self._set_tc02(TC02_ROTATION_MODE, value, "rotation_mode")
 
     async def set_tc02_color_rgb(self, r: int, g: int, b: int) -> bool:
         """Set TC02 RGB color (each channel 0–255)."""
-        return await self._set_feature(
-            f"TC02 color_rgb=({r},{g},{b})",
-            self._protocol.set_tc02_color_rgb(r, g, b),
-        )
+        for value, what in ((r, "red"), (g, "green"), (b, "blue")):
+            _check_byte(value, what)
+        return await self._write_setting(TC02_COLOR_RGB, bytes([r, g, b]), f"TC02 color=({r},{g},{b})")
 
     async def set_tc02_mood_light_mode(self, value: int) -> bool:
         """Set TC02 mood light mode."""
-        return await self._set_feature(
-            f"TC02 mood_light_mode={value}",
-            self._protocol.set_tc02_dp(TC02_MOOD_LIGHT_MODE, value),
-        )
+        return await self._set_tc02(TC02_MOOD_LIGHT_MODE, value, "mood_light_mode")
 
     async def set_tc02_led_color(self, value: int) -> bool:
         """Set TC02 LED color preset index."""
-        return await self._set_feature(
-            f"TC02 led_color={value}",
-            self._protocol.set_tc02_dp(TC02_LED_COLOR, value),
-        )
+        return await self._set_tc02(TC02_LED_COLOR, value, "led_color")
 
     async def set_tc02_sound_effect(self, value: int) -> bool:
         """Set TC02 sound effect index."""
-        return await self._set_feature(
-            f"TC02 sound_effect={value}",
-            self._protocol.set_tc02_dp(TC02_SOUND_EFFECT, value),
-        )
+        return await self._set_tc02(TC02_SOUND_EFFECT, value, "sound_effect")
 
     async def set_tc02_playback_frequency(self, value: int) -> bool:
-        """Set TC02 playback frequency (0–10)."""
-        return await self._set_feature(
-            f"TC02 playback_frequency={value}",
-            self._protocol.set_tc02_dp(TC02_PLAYBACK_FREQ, value),
-        )
+        """Set TC02 playback frequency."""
+        return await self._set_tc02(TC02_PLAYBACK_FREQ, value, "playback_frequency")
 
     async def set_tc02_volume(self, value: int) -> bool:
         """Set TC02 volume (0–100)."""
-        return await self._set_feature(
-            f"TC02 volume={value}",
-            self._protocol.set_tc02_dp(TC02_VOLUME, value),
-        )
+        return await self._set_tc02(TC02_VOLUME, value, "volume", high=100)
 
     async def set_tc02_auto_mode_countdown(self, value: int) -> bool:
         """Set TC02 auto mode countdown in minutes (total duration, 0–60)."""
-        return await self._set_feature(
-            f"TC02 auto_mode_countdown={value}",
-            self._protocol.set_tc02_dp(TC02_AUTO_COUNTDOWN, value),
-        )
+        return await self._set_tc02(TC02_AUTO_COUNTDOWN, value, "auto_mode_countdown", high=60)
+
+    # ------------------------------------------------------------------
+    # Listeners and status
+    # ------------------------------------------------------------------
 
     def add_state_listener(
         self, listener: Callable[[Dict[str, Any]], None]
@@ -1135,7 +1081,29 @@ class FeederDevice:
         ``feeding_status_text``, ``fault_code``, ``feed_records``, ...).
         Runs in the event loop; must not block.  Returns an unsubscribe function.
         """
-        listeners = self._protocol._state_listeners
+        return self._add_listener(self._protocol._state_listeners, listener)
+
+    def add_feed_record_listener(
+        self, listener: Callable[[List[FeedRecord]], None]
+    ) -> Callable[[], None]:
+        """Call ``listener`` with feed records not seen before (oldest first).
+
+        Records are de-duplicated for the lifetime of this object, but the
+        history the feeder sends after the first connection is new to it:
+        filter by ``FeedRecord.time`` if you only want feeds from now on.
+        Returns an unsubscribe function.
+        """
+        return self._add_listener(self._protocol._record_listeners, listener)
+
+    def add_connection_listener(
+        self, listener: Callable[[bool], None]
+    ) -> Callable[[], None]:
+        """Call ``listener(True)`` when a session is up and ``listener(False)``
+        when the link drops or is closed. Returns an unsubscribe function."""
+        return self._add_listener(self._protocol._connection_listeners, listener)
+
+    @staticmethod
+    def _add_listener(listeners: list, listener: Callable) -> Callable[[], None]:
         listeners.append(listener)
 
         def remove() -> None:

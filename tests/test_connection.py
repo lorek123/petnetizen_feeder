@@ -165,6 +165,7 @@ async def test_missing_verification_reply_times_out(monkeypatch):
 
 
 async def test_rejected_verification_fails_connect(caplog):
+    caplog.set_level(logging.DEBUG, logger="petnetizen_feeder")
     feeder, handed_out = make_feeder([FakeClient(verify_reply=0x00) for _ in range(3)])
     assert not await feeder.connect()
     assert "verification code rejected" in caplog.text
@@ -189,7 +190,8 @@ async def test_early_drop_is_retried_within_connect(caplog):
     await feeder.disconnect()
 
 
-async def test_reconnect_failure_logs_one_warning(caplog):
+async def test_reconnect_failure_logs_no_warning_and_keeps_the_reason(caplog):
+    """The caller decides what to log (HA: once when unavailable); the reason is in last_error."""
     caplog.set_level(logging.DEBUG, logger="petnetizen_feeder")
     good = FakeClient()
     feeder, _ = make_feeder([good] + [FakeClient(drop_after=0.05) for _ in range(3)])
@@ -199,10 +201,9 @@ async def test_reconnect_failure_logs_one_warning(caplog):
     caplog.clear()
     assert not await feeder.ensure_connected()
 
-    warnings = warnings_from(caplog)
-    assert len(warnings) == 1
-    assert "after 3 attempt(s)" in warnings[0].getMessage()
-    assert "dropped the link during setup" in warnings[0].getMessage()
+    assert not warnings_from(caplog)
+    assert "dropped the link during setup" in feeder.last_error
+    assert any("after 3 attempt(s)" in r.getMessage() for r in caplog.records)
 
 
 async def test_drop_of_established_link_logged_at_info(caplog):
@@ -350,8 +351,11 @@ async def test_unanswered_query_is_not_resent_in_the_same_session():
     feeder, _ = make_feeder([client])
     assert await feeder.connect()
 
-    assert await feeder.get_do_not_disturb() is None  # waits out the timeout once
+    # One miss may just be a busy feeder: it is asked again once.
+    assert await feeder.get_do_not_disturb() is None
+    assert await feeder.get_do_not_disturb() is None
     queries = [w for w in client.writes if w[1] == 0x17]
+    assert len(queries) == 2
     t = asyncio.get_running_loop().time()
     assert await feeder.get_do_not_disturb() is None
     assert asyncio.get_running_loop().time() - t < 0.1
@@ -369,11 +373,12 @@ async def test_power_mode_is_served_from_pushed_state():
     await feeder.disconnect()
 
 
-# Real feed-record dumps from a Du-W11B (2026-10-25), newest record first.
+# Real feed-record dumps from a Du-W11B, newest record first.  MANUAL_DUMP was
+# captured on 2026-12-19 (the 2026-10-25 copy had lost a record when pasted in).
 MANUAL_DUMP = bytes.fromhex(
-    "EB0C5A1A0A17110F230101001A0A151537170101001A0A1515371A0101001A050201261101"
-    "01001A0502090E250101001A0502090E270101001A040A160A070101001A040A160A0E0101"
-    "001A031909122B01010000AE"
+    "EB0C5A1A0C0B0D150A0101001A0B1914002C0101001A0B1914002E0101001A05020126110101"
+    "001A0502090E250101001A0502090E270101001A040A160A070101001A040A160A0E0101001A"
+    "031909122B0101001A031911140801010000AE"
 )
 PLAN_DUMP = bytes.fromhex(
     "EB0BB41A0A19090F020101001A0A04110F010101001A0A04150F050303001A0A05090F0201"
@@ -390,21 +395,22 @@ async def test_last_feed_is_newest_record_across_manual_and_plan_reports():
     assert await feeder.connect()
 
     last = feeder.get_last_feed_result()
-    # Not the oldest manual record (2026-03-25), but the newest of both lists.
+    # The newest of both lists (a manual feed), not the first or oldest record.
     assert last == {
-        "timestamp": "2026-10-25 09:15:02",
+        "timestamp": "2026-12-11 13:21:10",
         "portions": 1,
         "requested": 1,
-        "feed_type": "Plan",
+        "feed_type": "Manual",
         "status": "Success",
         "fault_code": 0,
     }
 
-    # A later manual feed report replaces it; an older one does not.
-    client._notify(frame(0x0C, 26, 10, 25, 22, 25, 42, 1, 1, 0))
-    assert feeder.get_last_feed_result()["timestamp"] == "2026-10-25 22:25:42"
+    # A later scheduled feed report replaces it; an older one does not.
+    client._notify(frame(0x0B, 26, 12, 12, 8, 0, 0, 1, 1, 0))
+    assert feeder.get_last_feed_result()["timestamp"] == "2026-12-12 08:00:00"
     client._notify(frame(0x0C, 26, 1, 1, 0, 0, 0, 1, 1, 0))
-    assert feeder.get_last_feed_result()["timestamp"] == "2026-10-25 22:25:42"
+    assert feeder.get_last_feed_result()["timestamp"] == "2026-12-12 08:00:00"
+    assert len(feeder.get_feed_records()) == 10 + 20 + 2
     await feeder.disconnect()
 
 

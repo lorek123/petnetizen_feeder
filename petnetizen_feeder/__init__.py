@@ -43,11 +43,46 @@ from .feeder import (
     discover_feeders,
 )
 from .models import MODEL_FEATURES, ModelFeatures, model_features
-from .protocol import decode_fault_flags
+from .protocol import decode_fault_flags, detect_device_type
+from .types import (
+    MAX_PORTIONS,
+    MAX_SCHEDULE_SLOTS,
+    DndSettings,
+    FaultFlags,
+    FeederError,
+    FeederNotConnectedError,
+    FeederState,
+    FeederUnsupportedError,
+    FeederVerificationError,
+    FeederWriteError,
+    FeedingStatus,
+    FeedOutcome,
+    FeedRecord,
+    FeedResult,
+    PowerSource,
+    ScheduleSlot,
+)
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 __all__ = [
+    "MAX_PORTIONS",
+    "MAX_SCHEDULE_SLOTS",
     "ConnectionFactory",
+    "DndSettings",
+    "FaultFlags",
+    "FeederError",
+    "FeederNotConnectedError",
+    "FeederState",
+    "FeederUnsupportedError",
+    "FeederVerificationError",
+    "FeederWriteError",
+    "FeedingStatus",
+    "FeedOutcome",
+    "FeedRecord",
+    "FeedResult",
+    "PowerSource",
+    "ScheduleSlot",
+    "detect_device_type",
     "FeederDevice",
     "FeedSchedule",
     "MODEL_FEATURES",

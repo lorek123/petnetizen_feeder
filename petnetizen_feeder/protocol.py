@@ -1,17 +1,36 @@
 """
 Low-level BLE protocol implementation for Petnetizen feeders.
 
-This module handles the Tuya BLE protocol encoding/decoding and device communication.
+Frames sent to the feeder:   EA <cmd> <len> <data...> 00 AE
+Frames from the feeder:      EB <cmd> <len> <data...> 00 AE
+
+Incoming notifications are reassembled into frames (a long frame can arrive in
+several notifications when the MTU is small) and every frame is validated
+(header, length byte, footer) before anything is decoded from it.  A frame
+that fails validation is dropped: decoding garbage would put wrong values into
+the state, and the schedule decoded here is written back by callers.
 """
 
 import asyncio
 import logging
 import time
-from datetime import datetime
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
+from datetime import datetime
 from typing import Any, Optional, List, Tuple
+
 from bleak import BleakClient, BleakScanner
 from bleak.backends.characteristic import BleakGATTCharacteristic
+
+from .types import (
+    FaultFlags,
+    FeederNotConnectedError,
+    FeederWriteError,
+    FeedingStatus,
+    FeedRecord,
+    PowerSource,
+    WEEKDAY_BITS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,11 +56,21 @@ HEARTBEAT_ACK_WINDOW_S = 5.0
 # How long send_verification_code() waits for the SET_FAMILY_ID reply.
 VERIFICATION_REPLY_TIMEOUT_S = 2.0
 
+# Fragments of one frame must arrive within this window; older partial data is dropped.
+FRAGMENT_TIMEOUT_S = 1.0
+
+# Feed records kept for de-duplication and get_feed_records().
+MAX_FEED_RECORDS = 100
+
+FRAME_HEADER_RX = 0xEB
+FRAME_HEADER_TX = 0xEA
+FRAME_FOOTER = 0xAE
+
 # decode_notification() keys that describe the frame rather than device state.
 _FRAME_KEYS = frozenset(
     {
         "raw", "raw_bytes", "header", "command", "command_name", "footer",
-        "length", "crc", "data_hex", "data_bytes", "error",
+        "length", "crc", "data_hex", "data_bytes", "error", "records",
     }
 )
 
@@ -70,10 +99,14 @@ CMD_DO_NOT_DISTURB_STATUS = "17"
 CMD_DO_NOT_DISTURB = "18"
 CMD_LONG_RING = "19"
 
-# F14B V2 real_tag overrides (whole DP table is remapped on this model)
-CMD_SYNC_TIME_F14B = "02"  # real_tag "02" = sync_time on F14B (= RESTORE_FACTORY on standard)
+# Writing one of these makes the cached state of the others stale as well.
+_RELATED_COMMANDS = {
+    CMD_DO_NOT_DISTURB: (CMD_DO_NOT_DISTURB_STATUS,),
+    CMD_DO_NOT_DISTURB_STATUS: (CMD_DO_NOT_DISTURB,),
+}
 
-# CP01B (DU-CP01B interactive cat toy) real_tag command bytes from DpCp01b enum
+# CP01B (DU-CP01B interactive cat toy) real_tag command bytes from DpCp01b enum.
+# Kept for reference: the CP01B uses a different frame format, see models.py.
 CP01B_ROTATION_MODE  = "2F"
 CP01B_PLAYBACK_FREQ  = "31"
 CP01B_SOUND_EFFECT   = "32"
@@ -94,6 +127,57 @@ TC02_PLAYBACK_FREQ   = "56"
 TC02_VOLUME          = "57"
 TC02_AUTO_COUNTDOWN  = "59"  # 2-byte payload: total_minutes remaining_minutes
 
+_COMMAND_NAMES = {
+    "00": "NAME_AND_VERSION",
+    "01": "SET_NAME",
+    "02": "RESTORE_FACTORY",
+    "03": "HEARTBEAT",
+    "04": "QUERY_MAC",
+    "05": "SYNC_TIME",
+    "06": "SET_FAMILY_ID",
+    "07": "SET_FEEDER_PLAN",
+    "08": "FEEDING",
+    "09": "FEEDING_STATUS",
+    "0A": "FAULT",
+    "0B": "PLAN_FEED_RESULT",
+    "0C": "MANUAL_FEED_RESULT",
+    "0D": "CHILD_LOCK",
+    "0E": "POWER_SUPPLY_METHOD",
+    "0F": "CONTROL_LED",
+    "10": "AUTO_LOCK",
+    "11": "QUERY_FEEDER_PLAN",
+    "12": "REMINDER_TONE",
+    "13": "ATMOSPHERE_LIGHT",
+    "17": "DO_NOT_DISTURB_STATUS",
+    "18": "DO_NOT_DISTURB",
+    "19": "LONG_RING",
+}
+
+# 1-byte boolean data points: command -> state key.
+_BOOL_COMMANDS = {
+    "0F": "led",
+    "10": "auto_lock",
+    "13": "atmosphere_light",
+    "19": "long_ring",
+}
+
+# 1-byte TC02 data points: command -> state key.
+_TC02_INT_COMMANDS = {
+    TC02_OPERATION_MODE: "tc02_operation_mode",
+    TC02_ROTATION_MODE: "tc02_rotation_mode",
+    TC02_MOOD_LIGHT_MODE: "tc02_mood_light_mode",
+    TC02_LED_COLOR: "tc02_led_color",
+    TC02_SOUND_EFFECT: "tc02_sound_effect",
+    TC02_PLAYBACK_FREQ: "tc02_playback_frequency",
+    TC02_VOLUME: "tc02_volume",
+}
+
+_POWER_MODE_TEXT = {
+    PowerSource.BATTERY: "Battery",
+    PowerSource.DC: "DC Power",
+    PowerSource.DC_AND_BATTERY: "DC Power + Battery",
+}
+
 
 # Service UUIDs for connection (per device type)
 FEEDER_SERVICE_UUIDS = [
@@ -102,8 +186,8 @@ FEEDER_SERVICE_UUIDS = [
     ALI_FEEDER_SERVICE_UUID,
 ]
 
-# Name prefixes for discovery (Android app uses unfiltered scan + name prefix match via DeviceType.bleNames)
-FEEDER_NAME_PREFIXES = ("Du", "JK", "ALI", "PET", "FEED")
+# Advertised name prefixes of feeders (the app's bleName values all start with "Du-"/"DU-").
+FEEDER_NAME_PREFIXES = ("DU-", "JK", "ALI")
 
 
 def detect_device_type(device_name: Optional[str] = None) -> str:
@@ -126,7 +210,7 @@ def detect_device_type(device_name: Optional[str] = None) -> str:
 
 
 def _is_feeder_by_name(name: str) -> bool:
-    """True if the advertised name matches a known feeder name prefix (Android-style)."""
+    """True if the advertised name starts with a known feeder name prefix."""
     if not name or not name.strip():
         return False
     name_upper = name.strip().upper()
@@ -137,13 +221,13 @@ async def discover_feeders(timeout: float = 10.0) -> List[Tuple[str, str, str]]:
     """
     Scan for Petnetizen feeder devices via BLE.
 
-    Uses unfiltered BLE scan (no service-UUID filter), then recognizes feeders by
-    advertised name prefix, matching the Android app behavior (bleNames / getDeviceTypeByName).
+    Uses an unfiltered BLE scan, then recognizes feeders by advertised name
+    prefix (``Du-``/``DU-`` like the app's model names, plus ``JK``/``ALI``).
 
     Returns:
         List of (address, name, device_type) for each feeder found.
         address is normalized (e.g. "E6:C0:07:09:A3:D3"), name is the advertised name,
-        device_type is "standard", "jk", or "ali".
+        device_type is as returned by ``detect_device_type``.
     """
     devices = await BleakScanner.discover(timeout=timeout)
     result: List[Tuple[str, str, str]] = []
@@ -167,13 +251,62 @@ def decode_fault_flags(fault_code: int) -> dict:
     """Split a FAULT (0A) code into the problems the app shows (FeederFaultBean bits).
 
     The app treats ``low_battery`` as meaningful only while running on batteries.
+    See also ``FaultFlags.from_code``.
     """
+    flags = FaultFlags.from_code(fault_code)
     return {
-        "stuck_grain": bool(fault_code & 0x01),
-        "food_blocked": bool(fault_code & 0x02),
-        "out_of_food": bool(fault_code & 0x04),
-        "low_battery": bool(fault_code & 0x10),
+        "stuck_grain": flags.stuck_grain,
+        "food_blocked": flags.food_blocked,
+        "out_of_food": flags.out_of_food,
+        "low_battery": flags.low_battery,
     }
+
+
+def _decode_weekdays(value: int) -> list:
+    return [day for day, bit in WEEKDAY_BITS.items() if value & bit]
+
+
+def _decode_schedule(data: bytes) -> list:
+    """QUERY_FEEDER_PLAN reply: 5 bytes per slot, from offset 0 (app BleFeederScheduleCodec)."""
+    if len(data) % 5:
+        raise ValueError(f"schedule data is {len(data)} bytes, not a multiple of 5")
+    slots = []
+    for offset in range(0, len(data), 5):
+        week, hour, minute, portions, enabled = data[offset : offset + 5]
+        if hour > 23 or minute > 59:
+            raise ValueError(f"schedule slot time {hour}:{minute} out of range")
+        slots.append(
+            {
+                "weekdays": _decode_weekdays(week),
+                "time": f"{hour:02d}:{minute:02d}",
+                "portions": portions,
+                "enabled": enabled == 1,
+            }
+        )
+    return slots
+
+
+def _decode_feed_records(data: bytes, scheduled: bool) -> list:
+    """Feed reports (0B scheduled, 0C manual): 9 bytes per record, newest first.
+
+    YY MM DD hh mm ss, portions dispensed, portions requested, fault bits
+    (app FeederResultBean).
+    """
+    if len(data) % 9:
+        raise ValueError(f"feed report data is {len(data)} bytes, not a multiple of 9")
+    records = []
+    for offset in range(0, len(data), 9):
+        r = data[offset : offset + 9]
+        records.append(
+            FeedRecord(
+                time=datetime(2000 + r[0], r[1], r[2], r[3], r[4], r[5]),  # ValueError if invalid
+                scheduled=scheduled,
+                dispensed=r[6],
+                requested=r[7],
+                fault=FaultFlags.from_code(r[8]),
+            )
+        )
+    return records
 
 
 class FeederBLEProtocol:
@@ -206,12 +339,12 @@ class FeederBLEProtocol:
             self.notify_uuid = FEEDER_NOTIFY_UUID
 
         self.client: Optional[BleakClient] = None
-        self.received_data = []
+        # Last frames received (for diagnostics).
+        self.received_data: deque = deque(maxlen=50)
         self.write_characteristic = None
         self.notify_characteristic = None
         self.supports_write_response = False
         self.supports_write_no_response = True
-        self.last_feed_result: Optional[dict] = None
 
         # Link bookkeeping, used to log exactly when and how a link died.
         self.connected_at: Optional[float] = None  # time.monotonic()
@@ -225,13 +358,22 @@ class FeederBLEProtocol:
         self._last_heartbeat_sent_at: Optional[float] = None
         self._verification_result: Optional[bool] = None
         self._verification_event = asyncio.Event()
+        self.last_time_sync: Optional[datetime] = None
+
+        # Incoming bytes not yet forming a whole frame, and when they started.
+        self._rx_buffer = bytearray()
+        self._rx_started = 0.0
 
         # Device state decoded from every notification (pushed or requested),
         # and when each command was last seen (time.monotonic()).
         self.last_state: dict = {}
         self.last_seen: dict = {}
-        self._waiters: list = []  # (frozenset of command codes, Future)
+        self._waiters: list = []  # (frozenset of command codes, Future, match or None)
         self._state_listeners: list = []  # callables taking the decoded state fields
+        self._record_listeners: list = []  # callables taking a list of new FeedRecords
+        self._connection_listeners: list = []  # callables taking True (up) / False (down)
+        self._feed_records: dict = {}  # FeedRecord.key -> FeedRecord
+        self._tasks: set = set()  # background tasks (kept referenced until done)
 
     def hex_string_to_bytes(self, hex_string: str) -> bytes:
         """Convert hex string to bytes"""
@@ -250,341 +392,274 @@ class FeederBLEProtocol:
         Format: EA + Command + Length + Data + CRC(00) + AE
         """
         # Whatever we send (query or set) makes the cached value for that
-        # command stale until the feeder answers.
+        # command (and its siblings) stale until the feeder answers.
         self.last_seen.pop(command, None)
+        for related in _RELATED_COMMANDS.get(command, ()):
+            self.last_seen.pop(related, None)
+        data_bytes = self.hex_string_to_bytes(action_hex) if action_hex else b""
         if length is None:
-            length = len(action_hex) // 2
+            length = len(data_bytes)
+        if length != len(data_bytes) or length > 255:
+            raise ValueError(f"bad payload length {length} for {len(data_bytes)} data bytes")
+        return bytes(
+            [FRAME_HEADER_TX, int(command, 16), length, *data_bytes, 0x00, FRAME_FOOTER]
+        )
 
-        command_int = int(command, 16)
-        command_bytes = bytearray()
-        command_bytes.append(0xEA)  # Header
-        command_bytes.append(command_int)  # Command byte
-        command_bytes.append(length)  # Length byte
+    # ------------------------------------------------------------------
+    # Incoming frames
+    # ------------------------------------------------------------------
 
-        if action_hex:
-            data_bytes = self.hex_string_to_bytes(action_hex)
-            command_bytes.extend(data_bytes)
+    def decode_notification(self, data: bytes) -> dict:
+        """Decode one complete feeder frame.
 
-        command_bytes.append(0x00)  # CRC placeholder
-        command_bytes.append(0xAE)  # Footer
-
-        return bytes(command_bytes)
-
-    def decode_notification(self, data: bytearray) -> dict:
-        """Decode notification data"""
-        if len(data) < 4:
-            return {"error": "Data too short"}
-
-        result = {"raw": self.bytes_to_hex_string(data), "raw_bytes": data}
-
+        Returns a dict of frame fields plus decoded state; on an invalid frame
+        it contains ``error`` and no state.
+        """
+        data = bytes(data)
+        result: dict = {"raw": self.bytes_to_hex_string(data), "raw_bytes": data}
+        if len(data) < 5:
+            result["error"] = "frame too short"
+            return result
+        command_hex = f"{data[1]:02X}"
+        length = data[2]
+        result.update(
+            header=f"{data[0]:02X}",
+            command=command_hex,
+            command_name=_COMMAND_NAMES.get(command_hex, "UNKNOWN"),
+            length=length,
+            footer=f"{data[-1]:02X}",
+            crc=f"{data[-2]:02X}",
+        )
+        if data[0] != FRAME_HEADER_RX:
+            result["error"] = f"bad header {data[0]:02X}"
+            return result
+        if len(data) != length + 5:
+            result["error"] = f"length byte {length} does not match {len(data)}-byte frame"
+            return result
+        if data[-1] != FRAME_FOOTER:
+            result["error"] = f"bad footer {data[-1]:02X}"
+            return result
+        section = data[3 : 3 + length]
+        result["data_hex"] = self.bytes_to_hex_string(section)
+        result["data_bytes"] = section
         try:
-            header = data[0]
-            command_byte = data[1]
-            command_hex = f"{command_byte:02X}"
-
-            result["header"] = f"{header:02X}"
-            result["command"] = command_hex
-
-            command_map = {
-                "00": "NAME_AND_VERSION",
-                "01": "SET_NAME",
-                "02": "RESTORE_FACTORY",
-                "03": "HEARTBEAT",
-                "04": "QUERY_MAC",
-                "05": "SYNC_TIME",
-                "06": "SET_FAMILY_ID",
-                "07": "SET_FEEDER_PLAN",
-                "08": "FEEDING",
-                "09": "FEEDING_STATUS",
-                "0A": "FAULT",
-                "0B": "PLAN_FEED_RESULT",
-                "0C": "MANUAL_FEED_RESULT",
-                "0D": "CHILD_LOCK",
-                "0E": "POWER_SUPPLY_METHOD",
-                "0F": "CONTROL_LED",
-                "10": "AUTO_LOCK",
-                "11": "QUERY_FEEDER_PLAN",
-                "12": "REMINDER_TONE",
-                "13": "ATMOSPHERE_LIGHT",
-                "17": "DO_NOT_DISTURB_STATUS",
-                "18": "DO_NOT_DISTURB",
-                "19": "LONG_RING",
-            }
-            result["command_name"] = command_map.get(command_hex, "UNKNOWN")
-
-            if len(data) >= 6:
-                footer = data[-1]
-                result["footer"] = f"{footer:02X}"
-                length_byte = data[2]
-                result["length"] = length_byte
-
-                crc_byte = data[-2] if len(data) > 2 else None
-                if crc_byte is not None:
-                    result["crc"] = f"{crc_byte:02X}"
-
-                data_section = data[3:-2] if len(data) > 5 else data[3:-1]
-                result["data_hex"] = self.bytes_to_hex_string(data_section)
-                result["data_bytes"] = bytes(data_section)
-
-                # Parse specific commands
-                if command_hex == "00" and len(data_section) >= 12:
-                    try:
-                        name = (
-                            data_section[:12]
-                            .decode("utf-8", errors="ignore")
-                            .strip("\x00")
-                            .strip()
-                        )
-                        if name:
-                            result["device_name"] = name
-                        if len(data_section) > 12:
-                            version = (
-                                data_section[12:]
-                                .decode("utf-8", errors="ignore")
-                                .strip("\x00")
-                                .strip()
-                            )
-                            if version:
-                                result["device_version"] = version
-                    except Exception:
-                        pass
-                elif command_hex == "0A" and len(data_section) >= 1:
-                    result["fault_code"] = data_section[0]
-                elif command_hex == "0E" and len(data_section) >= 1:
-                    result["power_mode"] = (
-                        "Battery" if data_section[0] == 0 else "DC Power"
-                    )
-                elif command_hex == "09" and len(data_section) >= 1:
-                    # Same codes as the app's FeederStatus enum.
-                    status_map = {0: "Idle", 1: "Feeding", 2: "Done", 3: "Failed"}
-                    result["feeding_status"] = data_section[0]
-                    result["feeding_status_text"] = status_map.get(
-                        data_section[0], f"Unknown({data_section[0]})"
-                    )
-                    if len(data_section) >= 6 and data_section[5] <= 100:
-                        result["battery_level"] = data_section[5]
-                elif command_hex == "0D" and len(data_section) >= 1:
-                    result["child_lock"] = data_section[0]
-                    result["child_lock_text"] = (
-                        "LOCKED" if data_section[0] == 1 else "UNLOCKED"
-                    )
-                elif command_hex == "0F" and len(data_section) >= 1:
-                    result["led"] = bool(data_section[0])
-                elif command_hex == "10" and len(data_section) >= 1:
-                    result["auto_lock"] = bool(data_section[0])
-                elif command_hex == "12" and len(data_section) >= 1:
-                    result["prompt_sound"] = data_section[0]
-                    result["prompt_sound_text"] = (
-                        "ON" if data_section[0] == 1 else "OFF"
-                    )
-                elif command_hex == "13" and len(data_section) >= 1:
-                    result["atmosphere_light"] = bool(data_section[0])
-                elif command_hex in ("17", "18") and len(data_section) >= 5:
-                    result["do_not_disturb"] = bool(data_section[0])
-                    result["dnd_start"] = f"{data_section[1]:02d}:{data_section[2]:02d}"
-                    result["dnd_end"] = f"{data_section[3]:02d}:{data_section[4]:02d}"
-                elif command_hex == "19" and len(data_section) >= 1:
-                    result["long_ring"] = bool(data_section[0])
-                elif command_hex == "08" and len(data_section) >= 1:
-                    result["feed_response"] = data_section[0]
-                    result["feed_response_text"] = (
-                        "Triggered"
-                        if data_section[0] == 1
-                        else f"Status({data_section[0]})"
-                    )
-                elif command_hex in ("0B", "0C") and len(data_section) >= 9:
-                    # Feed records, 9 bytes each, newest first (app FeederResultBean):
-                    # YY MM DD hh mm ss, portions dispensed, portions requested, fault bits.
-                    # 0B = scheduled feeds, 0C = manual feeds.
-                    feed_type = "Plan" if command_hex == "0B" else "Manual"
-                    feed_records = []
-                    for offset in range(0, len(data_section) - 8, 9):
-                        record = data_section[offset : offset + 9]
-                        timestamp = f"20{record[0]:02d}-{record[1]:02d}-{record[2]:02d} {record[3]:02d}:{record[4]:02d}:{record[5]:02d}"
-                        dispensed, requested, fault = record[6], record[7], record[8]
-                        feed_records.append(
-                            {
-                                "timestamp": timestamp,
-                                "portions": dispensed,
-                                "requested": requested,
-                                "feed_type": feed_type,
-                                "status": "Success"
-                                if fault == 0 and dispensed >= requested
-                                else "Failed",
-                                "fault_code": fault,
-                            }
-                        )
-                    if feed_records:
-                        result["feed_records"] = feed_records
-                elif command_hex == "06" and len(data_section) >= 1:
-                    result["verification_response"] = data_section[0]
-                    result["verification_success"] = data_section[0] == 1
-                elif command_hex == "11":
-                    # QUERY_FEEDER_PLAN response: 5 bytes per slot (week, hour, minute, portions, enabled)
-                    # Some firmwares send [num_slots] + slots; others send slots only
-                    slots = []
-                    offset = 0
-                    if len(data_section) >= 1 and 1 <= data_section[0] <= 15:
-                        # First byte might be slot count
-                        n = data_section[0]
-                        if len(data_section) >= 1 + 5 * n:
-                            offset = 1
-                    while offset + 5 <= len(data_section):
-                        week_val, hour, minute, portions, enabled = data_section[
-                            offset : offset + 5
-                        ]
-                        weekdays = [
-                            d
-                            for bit, d in [
-                                (1, "sun"),
-                                (2, "mon"),
-                                (4, "tue"),
-                                (8, "wed"),
-                                (16, "thu"),
-                                (32, "fri"),
-                                (64, "sat"),
-                            ]
-                            if week_val & bit
-                        ]
-                        slots.append(
-                            {
-                                "weekdays": weekdays,
-                                "time": f"{hour:02d}:{minute:02d}",
-                                "portions": portions,
-                                "enabled": bool(enabled),
-                            }
-                        )
-                        offset += 5
-                    if slots:
-                        result["feed_plan_slots"] = slots
-                elif command_hex == CP01B_ROTATION_MODE and len(data_section) >= 1:
-                    result["rotation_mode"] = data_section[0]
-                elif command_hex == CP01B_PLAYBACK_FREQ and len(data_section) >= 1:
-                    result["playback_frequency"] = data_section[0]
-                elif command_hex == CP01B_SOUND_EFFECT and len(data_section) >= 1:
-                    result["sound_effect"] = data_section[0]
-                elif command_hex == CP01B_OPERATION_MODE and len(data_section) >= 1:
-                    result["operation_mode"] = data_section[0]
-                elif command_hex == CP01B_VOLUME and len(data_section) >= 1:
-                    result["volume"] = data_section[0]
-                elif command_hex == CP01B_AUTO_COUNTDOWN and len(data_section) >= 1:
-                    result["auto_mode_countdown"] = data_section[0]
-                elif command_hex == CP01B_PROMPT_SOUND and len(data_section) >= 1:
-                    result["cp01b_prompt_sound"] = bool(data_section[0])
-                elif command_hex == CP01B_FUN_MODE and len(data_section) >= 1:
-                    result["fun_mode"] = data_section[0]
-                # TC02 (Du-TC02 laser cat teaser) DPs — real_tags 50-59
-                elif command_hex == TC02_OPERATION_MODE and len(data_section) >= 1:
-                    result["tc02_operation_mode"] = data_section[0]
-                elif command_hex == TC02_ROTATION_MODE and len(data_section) >= 1:
-                    result["tc02_rotation_mode"] = data_section[0]
-                elif command_hex == TC02_COLOR_RGB and len(data_section) >= 3:
-                    result["tc02_color_r"] = data_section[0]
-                    result["tc02_color_g"] = data_section[1]
-                    result["tc02_color_b"] = data_section[2]
-                elif command_hex == TC02_MOOD_LIGHT_MODE and len(data_section) >= 1:
-                    result["tc02_mood_light_mode"] = data_section[0]
-                elif command_hex == TC02_LED_COLOR and len(data_section) >= 1:
-                    result["tc02_led_color"] = data_section[0]
-                elif command_hex == TC02_SOUND_EFFECT and len(data_section) >= 1:
-                    result["tc02_sound_effect"] = data_section[0]
-                elif command_hex == TC02_PLAYBACK_FREQ and len(data_section) >= 1:
-                    result["tc02_playback_frequency"] = data_section[0]
-                elif command_hex == TC02_VOLUME and len(data_section) >= 1:
-                    result["tc02_volume"] = data_section[0]
-                elif command_hex == TC02_AUTO_COUNTDOWN and len(data_section) >= 2:
-                    result["tc02_auto_countdown_total"] = data_section[0]
-                    result["tc02_auto_countdown_remaining"] = data_section[1]
-        except Exception as e:
-            result["error"] = str(e)
-
+            self._decode_data(command_hex, section, result)
+        except (ValueError, IndexError) as exc:
+            result["error"] = str(exc)
+            for key in [k for k in result if k not in _FRAME_KEYS]:
+                del result[key]
         return result
 
+    def _decode_data(self, cmd: str, d: bytes, result: dict) -> None:
+        """Add the decoded state of one data section to ``result``."""
+        if cmd == "00" and len(d) >= 12:
+            name = d[:12].decode("utf-8", errors="ignore").strip("\x00").strip()
+            if name:
+                result["device_name"] = name
+            version = d[12:].decode("utf-8", errors="ignore").strip("\x00").strip()
+            if version:
+                result["device_version"] = version
+        elif cmd == "06" and len(d) >= 1:
+            result["verification_response"] = d[0]
+            result["verification_success"] = d[0] == 1
+        elif cmd == "07" and len(d) >= 1:
+            result["feed_plan_set"] = d[0] == 1
+        elif cmd == "08" and len(d) >= 1:
+            result["feed_response"] = d[0]
+            result["feed_accepted"] = d[0] == 1
+            result["feed_response_text"] = "Triggered" if d[0] == 1 else f"Status({d[0]})"
+        elif cmd == "09" and len(d) >= 1:
+            result["feeding_status"] = d[0]
+            status = FeedingStatus.from_code(d[0])
+            if status is not None:
+                result["feeding_status_text"] = status.value.capitalize()
+        elif cmd == "0A" and len(d) >= 1:
+            result["fault_code"] = d[0]
+        elif cmd in ("0B", "0C"):
+            records = _decode_feed_records(d, scheduled=cmd == "0B")
+            if records:
+                result["records"] = records
+                result["feed_records"] = [r.as_dict() for r in records]
+        elif cmd == "0D" and len(d) >= 1:
+            result["child_lock"] = d[0]
+            result["child_lock_text"] = "LOCKED" if d[0] == 1 else "UNLOCKED"
+        elif cmd == "0E" and len(d) >= 1:
+            source = PowerSource.from_code(d[0])
+            if source is not None:
+                result["power_source"] = source
+                result["power_mode"] = _POWER_MODE_TEXT[source]
+        elif cmd == "11":
+            result["feed_plan_slots"] = _decode_schedule(d)
+        elif cmd == "12" and len(d) >= 1:
+            result["prompt_sound"] = d[0]
+            result["prompt_sound_text"] = "ON" if d[0] == 1 else "OFF"
+        elif cmd in _BOOL_COMMANDS and len(d) >= 1:
+            result[_BOOL_COMMANDS[cmd]] = bool(d[0])
+        elif cmd in ("17", "18") and len(d) >= 1:
+            # 17 is the on/off status (1 byte); 18 is the setting: on/off, start, end.
+            if cmd == "18" and len(d) < 5:
+                raise ValueError("do-not-disturb setting shorter than 5 bytes")
+            result["do_not_disturb"] = d[0] == 1
+            if len(d) >= 5:
+                if d[1] > 23 or d[2] > 59 or d[3] > 23 or d[4] > 59:
+                    raise ValueError("do-not-disturb time out of range")
+                result["dnd_start"] = f"{d[1]:02d}:{d[2]:02d}"
+                result["dnd_end"] = f"{d[3]:02d}:{d[4]:02d}"
+        elif cmd in _TC02_INT_COMMANDS and len(d) >= 1:
+            result[_TC02_INT_COMMANDS[cmd]] = d[0]
+        elif cmd == TC02_COLOR_RGB and len(d) >= 3:
+            result["tc02_color_r"], result["tc02_color_g"], result["tc02_color_b"] = d[:3]
+        elif cmd == TC02_AUTO_COUNTDOWN and len(d) >= 2:
+            result["tc02_auto_countdown_total"] = d[0]
+            result["tc02_auto_countdown_remaining"] = d[1]
+
     def clear_notifications(self) -> None:
-        """Clear accumulated notification data."""
+        """Clear the recent-frames log."""
         self.received_data.clear()
 
     def notification_handler(self, sender: BleakGATTCharacteristic, data: bytearray):
-        """Handle notifications from the device."""
+        """Handle notifications from the device: reassemble and process whole frames."""
         _LOGGER.debug(
             "[%s] Notification received: %s (%d bytes)",
             self.device_address,
             data.hex().upper(),
             len(data),
         )
-        self.received_data.append(data)
         now = self.last_notification_at = time.monotonic()
+        if self._rx_buffer and now - self._rx_started > FRAGMENT_TIMEOUT_S:
+            _LOGGER.debug(
+                "[%s] Dropping incomplete frame %s",
+                self.device_address,
+                self._rx_buffer.hex().upper(),
+            )
+            self._rx_buffer.clear()
+        if not self._rx_buffer:
+            self._rx_started = now
+        self._rx_buffer += data
+        while self._rx_buffer:
+            buf = self._rx_buffer
+            if buf[0] != FRAME_HEADER_RX:
+                _LOGGER.debug(
+                    "[%s] Dropping data that is not a frame: %s",
+                    self.device_address,
+                    buf.hex().upper(),
+                )
+                buf.clear()
+                break
+            if len(buf) < 3 or len(buf) < buf[2] + 5:
+                break  # wait for the rest of the frame
+            size = buf[2] + 5
+            frame = bytes(buf[:size])
+            del buf[:size]
+            self._rx_started = now
+            self._handle_frame(frame, now)
 
-        decoded = self.decode_notification(data)
+    def _handle_frame(self, frame: bytes, now: float) -> None:
+        self.received_data.append(frame)
+        decoded = self.decode_notification(frame)
         code = decoded.get("command")
-        if code and "error" not in decoded:
-            self.last_seen[code] = now
-            fields = {k: v for k, v in decoded.items() if k not in _FRAME_KEYS}
-            self.last_state.update(fields)
-            # Track the newest feed (manual 0C or scheduled 0B) across all reports.
-            if decoded.get("feed_records"):
-                newest = max(decoded["feed_records"], key=lambda r: r["timestamp"])
-                current = self.last_feed_result
-                if current is None or newest["timestamp"] >= current["timestamp"]:
-                    self.last_feed_result = newest
-            for codes, fut in self._waiters:
-                if code in codes and not fut.done():
-                    fut.set_result(decoded)
-            if fields:
-                for listener in list(self._state_listeners):
-                    try:
-                        listener(fields)
-                    except Exception:
-                        _LOGGER.exception(
-                            "[%s] State listener failed", self.device_address
-                        )
-
-        if len(data) >= 2:
-            cmd = f"{data[1]:02X}"
-
-            # Reply to SET_FAMILY_ID: data byte 01 = verification code accepted.
-            # Only visible when notifications are enabled before the code is sent.
-            if cmd == "06" and len(data) >= 4:
-                self._verification_result = data[3] == 1
-                self._verification_event.set()
-
-            # The feeder firmware pushes CMD_SYNC_TIME ("05") as a device-initiated
-            # request for the current time.  The Android app responds immediately via
-            # BleSyncTimeCodec.handlerController → BleDeviceController.syncTime().
-            # If we ignore it the feeder clock stays wrong (e.g. after a power outage).
-            if cmd == "05":
-                _LOGGER.debug(
-                    "[%s] Device requested time sync — scheduling auto-response",
-                    self.device_address,
-                )
+        if "error" in decoded:
+            _LOGGER.debug(
+                "[%s] Ignoring invalid frame %s: %s",
+                self.device_address,
+                decoded["raw"],
+                decoded["error"],
+            )
+            return
+        self.last_seen[code] = now
+        fields = {k: v for k, v in decoded.items() if k not in _FRAME_KEYS}
+        self.last_state.update(fields)
+        if decoded.get("records"):
+            self._add_feed_records(decoded["records"])
+        for codes, fut, match in list(self._waiters):
+            if code in codes and not fut.done() and (match is None or match(decoded)):
+                fut.set_result(decoded)
+        if fields:
+            for listener in list(self._state_listeners):
                 try:
-                    asyncio.ensure_future(self.send_sync_time())
-                except RuntimeError:
-                    pass  # No event loop running (unlikely in BLE context)
+                    listener(fields)
+                except Exception:
+                    _LOGGER.exception("[%s] State listener failed", self.device_address)
 
-            # Some firmware builds initiate CMD_HEARTBEAT ("03") from the device side
-            # and expect an echo ACK.  The Android product-test controller replies with
-            # the same command / length 0.  We mirror that here to keep parity.
-            # The feeder also answers each of *our* heartbeats with EB 03 00 00 AE;
-            # echoing that would ping-pong forever, so ignore replies to ours.
-            elif cmd == "03":
-                sent_at = self._last_heartbeat_sent_at
-                if (
-                    sent_at is not None
-                    and time.monotonic() - sent_at < HEARTBEAT_ACK_WINDOW_S
-                ):
-                    _LOGGER.debug(
-                        "[%s] Heartbeat acknowledged", self.device_address
-                    )
-                    return
+        if code == "06" and "verification_success" in decoded:
+            # Reply to SET_FAMILY_ID: only visible when notifications are enabled
+            # before the code is sent.
+            self._verification_result = decoded["verification_success"]
+            self._verification_event.set()
+        elif code == "05":
+            # The feeder asks for the time (e.g. after a power outage); the app
+            # answers at once (BleSyncTimeCodec.handlerController).
+            _LOGGER.debug("[%s] Device requested time sync", self.device_address)
+            self._spawn(self.send_sync_time())
+        elif code == "03":
+            # The feeder answers each of *our* heartbeats with EB 03 00 00 AE;
+            # echoing that would ping-pong forever, so only echo its own pings.
+            sent_at = self._last_heartbeat_sent_at
+            if sent_at is not None and now - sent_at < HEARTBEAT_ACK_WINDOW_S:
+                _LOGGER.debug("[%s] Heartbeat acknowledged", self.device_address)
+            else:
+                _LOGGER.debug("[%s] Device heartbeat ping, echoing", self.device_address)
+                self._spawn(self.send_heartbeat())
+
+    def _spawn(self, coro: Awaitable[Any]) -> None:
+        """Run ``coro`` in the background, keeping a reference until it is done."""
+        try:
+            task = asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            coro.close()  # no running loop
+            return
+        self._tasks.add(task)
+
+        def done(t: asyncio.Task) -> None:
+            self._tasks.discard(t)
+            if not t.cancelled() and t.exception() is not None:
                 _LOGGER.debug(
-                    "[%s] Device heartbeat ping — scheduling echo ACK",
-                    self.device_address,
+                    "[%s] Background reply failed: %s", self.device_address, t.exception()
                 )
+
+        task.add_done_callback(done)
+
+    # ------------------------------------------------------------------
+    # Feed records
+    # ------------------------------------------------------------------
+
+    def _add_feed_records(self, records: list) -> None:
+        new = [r for r in records if r.key not in self._feed_records]
+        for record in new:
+            self._feed_records[record.key] = record
+        if len(self._feed_records) > MAX_FEED_RECORDS:
+            keep = sorted(self._feed_records.values(), key=lambda r: r.time)[-MAX_FEED_RECORDS:]
+            self._feed_records = {r.key: r for r in keep}
+        if new:
+            new.sort(key=lambda r: r.time)
+            for listener in list(self._record_listeners):
                 try:
-                    asyncio.ensure_future(self.send_heartbeat())
-                except RuntimeError:
-                    pass
+                    listener(list(new))
+                except Exception:
+                    _LOGGER.exception("[%s] Feed record listener failed", self.device_address)
+
+    @property
+    def feed_records(self) -> list:
+        """Every feed record seen, newest first."""
+        return sorted(self._feed_records.values(), key=lambda r: r.time, reverse=True)
+
+    @property
+    def last_feed_record(self) -> Optional[FeedRecord]:
+        records = self._feed_records.values()
+        return max(records, key=lambda r: r.time) if records else None
+
+    @property
+    def last_feed_result(self) -> Optional[dict]:
+        """Newest feed record in the legacy dict shape, or None."""
+        record = self.last_feed_record
+        return record.as_dict() if record else None
+
+    def _notify_connection(self, connected: bool) -> None:
+        for listener in list(self._connection_listeners):
+            try:
+                listener(connected)
+            except Exception:
+                _LOGGER.exception("[%s] Connection listener failed", self.device_address)
 
     async def _request_mtu(self, desired_mtu: int = 512) -> int:
         """Request an MTU exchange, mirroring the Android app's requestMtu(512).
@@ -680,6 +755,7 @@ class FeederBLEProtocol:
         self._expected_disconnect = False
         self._verification_result = None
         self._verification_event.clear()
+        self._rx_buffer.clear()
         if ble_client is not None:
             _LOGGER.debug("[%s] Using provided BleakClient", self.device_address)
             self.client = ble_client
@@ -785,107 +861,6 @@ class FeederBLEProtocol:
             )
             return False
 
-    async def set_led(self, enabled: bool):
-        """Set LED on/off."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(
-            CMD_CONTROL_LED, length=1, action_hex="01" if enabled else "00"
-        )
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            _LOGGER.warning("[%s] Failed to set LED: %s", self.device_address, exc)
-
-    async def set_auto_lock(self, enabled: bool):
-        """Set auto lock on/off."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(
-            CMD_AUTO_LOCK, length=1, action_hex="01" if enabled else "00"
-        )
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to set auto lock: %s", self.device_address, exc
-            )
-
-    async def set_atmosphere_light(self, enabled: bool):
-        """Set atmosphere light on/off."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(
-            CMD_ATMOSPHERE_LIGHT, length=1, action_hex="01" if enabled else "00"
-        )
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to set atmosphere light: %s", self.device_address, exc
-            )
-
-    async def factory_reset(self):
-        """Send factory reset command."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(CMD_RESTORE_FACTORY, length=1, action_hex="01")
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(1.0)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to send factory reset: %s", self.device_address, exc
-            )
-
-    async def query_do_not_disturb(self):
-        """Query do-not-disturb status."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(CMD_DO_NOT_DISTURB_STATUS, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning("[%s] Failed to query DND: %s", self.device_address, exc)
-
-    async def set_do_not_disturb(
-        self, enabled: bool, start_time: str = "22:00", end_time: str = "08:00"
-    ):
-        """Set do-not-disturb. start_time/end_time in 'HH:MM' format."""
-        if not await self._ensure_connected():
-            return
-        try:
-            sh, sm = (int(x) for x in start_time.split(":"))
-            eh, em = (int(x) for x in end_time.split(":"))
-        except (ValueError, AttributeError):
-            _LOGGER.warning("[%s] Invalid DND time format", self.device_address)
-            return
-        action = f"{'01' if enabled else '00'}{sh:02X}{sm:02X}{eh:02X}{em:02X}"
-        command = self.encode_command(CMD_DO_NOT_DISTURB, length=5, action_hex=action)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            _LOGGER.warning("[%s] Failed to set DND: %s", self.device_address, exc)
-
-    async def set_long_ring(self, enabled: bool):
-        """Set long ring / extended sound on/off."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(
-            CMD_LONG_RING, length=1, action_hex="01" if enabled else "00"
-        )
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to set long ring: %s", self.device_address, exc
-            )
-
     async def disconnect(self):
         """Disconnect from the device"""
         self._expected_disconnect = True
@@ -971,13 +946,16 @@ class FeederBLEProtocol:
         send: Callable[[], Awaitable[Any]],
         codes: Iterable[str],
         timeout: float,
+        match: Optional[Callable[[dict], bool]] = None,
     ) -> Optional[dict]:
-        """Run ``send()`` and return the first decoded reply whose command is in ``codes``.
+        """Run ``send()`` and return the first decoded reply whose command is in ``codes``
+        (and for which ``match`` returns True, if given).
 
         Returns as soon as the reply arrives, or None after ``timeout`` seconds.
+        Errors raised by ``send()`` propagate.
         """
         fut = asyncio.get_running_loop().create_future()
-        entry = (frozenset(codes), fut)
+        entry = (frozenset(codes), fut, match)
         self._waiters.append(entry)
         try:
             await send()
@@ -999,6 +977,8 @@ class FeederBLEProtocol:
         if self._expected_disconnect:
             _LOGGER.debug("[%s] BLE link closed", self.device_address)
             return
+        if self.session_ready:
+            self._notify_connection(False)
         if self.connected_at is not None:
             self.dropped_after = now - self.connected_at
         since_connect = (
@@ -1020,231 +1000,76 @@ class FeederBLEProtocol:
             since_rx,
         )
 
-    async def query_feeder_plan(self):
-        """Query the feed schedule (response via notification, command 11)."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(CMD_QUERY_FEEDER_PLAN, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to query feed plan: %s",
-                self.device_address,
-                exc,
-            )
+    # ------------------------------------------------------------------
+    # Outgoing commands
+    # ------------------------------------------------------------------
 
-    async def query_name_version(self):
-        """Query device name and firmware version (response via notification, command 00)."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(CMD_QUERY_NAME_VERSION, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to query name/version: %s",
-                self.device_address,
-                exc,
-            )
+    async def write(self, command: bytes) -> None:
+        """Write one encoded frame.
 
-    async def send_sync_time(self, dt: Optional[datetime] = None):
-        """Send current time to the device.
-
-        Standard (V1): EA 05 06 [YY MM DD HH mm ss] 00 AE
-        F14B (V2):     EA 02 07 [YY MM DD HH mm ss DOW] 00 AE
-        DOW = isoweekday() % 7 → Mon=1 … Sat=6, Sun=0
+        Raises FeederNotConnectedError when there is no link (after one
+        reconnect attempt in standalone mode) and FeederWriteError when the
+        GATT write fails.
         """
         if not await self._ensure_connected():
-            return
+            raise FeederNotConnectedError(f"not connected to {self.device_address}")
+        try:
+            await self.client.write_gatt_char(self.write_uuid, command, response=False)
+        except Exception as exc:
+            raise FeederWriteError(
+                f"writing {command.hex().upper()} to {self.device_address} failed: {exc}"
+            ) from exc
+
+    async def send_command(self, cmd_hex: str, data: bytes = b"") -> None:
+        """Encode and write ``cmd_hex`` with ``data`` (empty = query)."""
+        await self.write(self.encode_command(cmd_hex, len(data), data.hex()))
+
+    async def query_command(self, cmd_hex: str) -> None:
+        """Send a length-0 query for ``cmd_hex``; the reply arrives as a notification."""
+        await self.send_command(cmd_hex)
+
+    async def query_feeder_plan(self) -> None:
+        await self.query_command(CMD_QUERY_FEEDER_PLAN)
+
+    async def query_name_version(self) -> None:
+        await self.query_command(CMD_QUERY_NAME_VERSION)
+
+    async def query_fault(self) -> None:
+        await self.query_command(CMD_FAULT)
+
+    async def query_power_mode(self) -> None:
+        await self.query_command(CMD_POWER_SUPPLY_METHOD)
+
+    async def query_child_lock(self) -> None:
+        await self.query_command(CMD_CHILD_LOCK)
+
+    async def query_reminder_tone(self) -> None:
+        await self.query_command(CMD_REMINDER_TONE)
+
+    async def query_feeding_status(self) -> None:
+        await self.query_command(CMD_FEEDING_STATUS)
+
+    async def query_do_not_disturb(self) -> None:
+        await self.query_command(CMD_DO_NOT_DISTURB_STATUS)
+
+    async def query_do_not_disturb_setting(self) -> None:
+        await self.query_command(CMD_DO_NOT_DISTURB)
+
+    async def send_sync_time(self, dt: Optional[datetime] = None) -> datetime:
+        """Set the feeder clock: EA 05 06 [YY MM DD HH mm ss] 00 AE.
+
+        Returns the time that was sent; raises FeederError on failure.
+        """
         if dt is None:
             dt = self.clock()
-        if self.device_type == "f14b":
-            dow = dt.isoweekday() % 7  # Mon=1..Sat=6, Sun=0
-            action_bytes = bytes([
-                dt.year % 100, dt.month, dt.day,
-                dt.hour, dt.minute, dt.second, dow,
-            ])
-            command = self.encode_command(
-                CMD_SYNC_TIME_F14B, length=7, action_hex=action_bytes.hex().upper()
-            )
-            _LOGGER.debug(
-                "[%s] Sync time V2 to %s dow=%d", self.device_address, dt, dow
-            )
-        else:
-            action_bytes = bytes([
-                dt.year % 100, dt.month, dt.day,
-                dt.hour, dt.minute, dt.second,
-            ])
-            command = self.encode_command(
-                CMD_SYNC_TIME, length=6, action_hex=action_bytes.hex().upper()
-            )
-            _LOGGER.debug("[%s] Sync time V1 to %s", self.device_address, dt)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(1)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to sync time: %s",
-                self.device_address,
-                exc,
-            )
-
-    async def query_fault(self):
-        """Query fault status"""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(CMD_FAULT, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to query fault status: %s",
-                self.device_address,
-                exc,
-            )
-
-
-    async def query_command(self, cmd_hex: str):
-        """Send a length-0 query for ``cmd_hex``; the reply arrives as a notification."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(cmd_hex, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to query %s: %s",
-                self.device_address,
-                cmd_hex,
-                exc,
-            )
-
-    async def query_power_mode(self):
-        """Query power source (response via notification, command 0E)"""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(CMD_POWER_SUPPLY_METHOD, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to query power source: %s",
-                self.device_address,
-                exc,
-            )
-
-    async def query_child_lock(self):
-        """Query child lock status"""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(CMD_CHILD_LOCK, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to query child lock: %s",
-                self.device_address,
-                exc,
-            )
-
-    async def query_reminder_tone(self):
-        """Query prompt sound / reminder tone status"""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(CMD_REMINDER_TONE, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to query reminder tone: %s",
-                self.device_address,
-                exc,
-            )
-
-    async def query_feeding_status(self):
-        """Query feeding status"""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(CMD_FEEDING_STATUS, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to query feeding status: %s",
-                self.device_address,
-                exc,
-            )
-
-    async def query_cp01b_dp(self, cmd_hex: str) -> None:
-        """Query a CP01B data-point by its command byte and wait for the notification."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(cmd_hex, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] CP01B query cmd=%s failed: %s", self.device_address, cmd_hex, exc
-            )
-
-    async def set_cp01b_dp(self, cmd_hex: str, value: int) -> None:
-        """Write a 1-byte CP01B data-point."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(cmd_hex, length=1, action_hex=f"{value:02X}")
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] CP01B set cmd=%s val=%d failed: %s",
-                self.device_address, cmd_hex, value, exc,
-            )
-
-    async def query_tc02_dp(self, cmd_hex: str) -> None:
-        """Query a TC02 data-point by its command byte and wait for the notification."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(cmd_hex, length=0)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] TC02 query cmd=%s failed: %s", self.device_address, cmd_hex, exc
-            )
-
-    async def set_tc02_dp(self, cmd_hex: str, value: int) -> None:
-        """Write a 1-byte TC02 data-point."""
-        if not await self._ensure_connected():
-            return
-        command = self.encode_command(cmd_hex, length=1, action_hex=f"{value:02X}")
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] TC02 set cmd=%s val=%d failed: %s",
-                self.device_address, cmd_hex, value, exc,
-            )
-
-    async def set_tc02_color_rgb(self, r: int, g: int, b: int) -> None:
-        """Write RGB color to TC02 (3-byte payload)."""
-        if not await self._ensure_connected():
-            return
-        action_hex = f"{r:02X}{g:02X}{b:02X}"
-        command = self.encode_command(TC02_COLOR_RGB, length=3, action_hex=action_hex)
-        try:
-            await self.client.write_gatt_char(self.write_uuid, command, response=False)
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] TC02 set_color_rgb(%d,%d,%d) failed: %s",
-                self.device_address, r, g, b, exc,
-            )
+        data = bytes([dt.year % 100, dt.month, dt.day, dt.hour, dt.minute, dt.second])
+        _LOGGER.debug("[%s] Sync time to %s", self.device_address, dt)
+        await self.send_command(CMD_SYNC_TIME, data)
+        self.last_time_sync = dt
+        return dt
 
     async def send_heartbeat(self) -> bool:
-        """Send a heartbeat packet (CMD_HEARTBEAT, no payload) to keep the BLE link alive.
+        """Send a heartbeat packet (CMD_HEARTBEAT, no payload).
 
         The feeder answers with EB 03 00 00 AE.  Measured on a Du-W11B
         (fw 110), an established link survives well over two minutes with no
@@ -1282,13 +1107,9 @@ class FeederBLEProtocol:
             )
             return False
 
-        _LOGGER.info(
-            "[%s] Connection lost, attempting reconnect",
-            self.device_address,
-        )
+        _LOGGER.debug("[%s] Connection lost, attempting reconnect", self.device_address)
         result = await self.connect()
-        if result:
-            _LOGGER.info("[%s] Reconnected successfully", self.device_address)
-        else:
-            _LOGGER.warning("[%s] Reconnection failed", self.device_address)
+        _LOGGER.debug(
+            "[%s] Reconnect %s", self.device_address, "succeeded" if result else "failed"
+        )
         return result
