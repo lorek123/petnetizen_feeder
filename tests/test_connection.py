@@ -499,3 +499,35 @@ async def test_failing_state_listener_does_not_break_others(caplog):
     assert seen[-1]["child_lock"] == 0
     assert "State listener failed" in caplog.text
     await feeder.disconnect()
+
+
+async def test_schedule_no_answer_is_none_and_empty_plan_is_empty(monkeypatch):
+    """No answer must not look like 'no feedings': writing [] back erases the plan."""
+    real_request = None
+
+    async def quick_request(send, codes, timeout):
+        return await real_request(send, codes, min(timeout, 0.1))
+
+    silent = FakeClient()
+    empty = FakeClient(replies={0x11: frame(0x11)})
+    feeder, _ = make_feeder([silent])
+    assert await feeder.connect()
+    real_request = feeder._protocol.request
+    monkeypatch.setattr(feeder._protocol, "request", quick_request)
+    assert await feeder.query_schedule() is None
+    await feeder.disconnect()
+
+    feeder, _ = make_feeder([empty])
+    assert await feeder.connect()
+    assert await feeder.query_schedule() == []
+    await feeder.disconnect()
+
+
+async def test_dnd_reply_reports_times_as_sent():
+    client = FakeClient(replies={0x17: frame(0x17, 1, 21, 30, 6, 45)})
+    feeder, _ = make_feeder([client])
+    assert await feeder.connect()
+    assert await feeder.get_do_not_disturb() == {
+        "enabled": True, "start_time": "21:30", "end_time": "06:45"
+    }
+    await feeder.disconnect()

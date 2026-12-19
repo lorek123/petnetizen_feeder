@@ -113,7 +113,7 @@ the same proxy failed every connection while enabling notifications (error 19).
 |---|---|---|
 | `feed(portions=1)` | `bool` | 1–15 portions |
 | `set_schedule(schedules)` | `bool` | List of `FeedSchedule` |
-| `query_schedule()` | `list[dict]` | Current schedule from device |
+| `query_schedule()` | `list[dict] \| None` | Current schedule from device; `None` if it did not answer (not the same as no feedings) |
 | `sync_time(dt=None)` | — | Syncs device clock (default: now) |
 | `get_device_info()` | `dict` | `device_name`, `device_version` |
 | `factory_reset()` | `bool` | |

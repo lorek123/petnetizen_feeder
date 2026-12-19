@@ -661,12 +661,14 @@ class FeederDevice:
         except Exception as e:
             raise RuntimeError(f"Failed to set sound: {e}") from e
 
-    async def query_schedule(self) -> List[Dict]:
+    async def query_schedule(self) -> Optional[List[Dict]]:
         """
         Query current feed schedule.
 
         Returns:
-            List of schedule dictionaries
+            List of schedule dictionaries (empty when the feeder has no
+            feedings), or None if the feeder did not answer.  Do not treat
+            None as an empty schedule: writing that back would erase it.
 
         Raises:
             RuntimeError: If not connected
@@ -681,7 +683,7 @@ class FeederDevice:
         )
         if decoded is None:
             _LOGGER.warning("No response to schedule query within 4s")
-            return []
+            return None
         slots = decoded.get("feed_plan_slots") or []
         _LOGGER.debug("Schedule received: %d slot(s)", len(slots))
         return slots
@@ -897,7 +899,7 @@ class FeederDevice:
         decoded = await self._query_state(
             self._protocol.query_do_not_disturb, ("17", "18")
         )
-        if decoded is None or "do_not_disturb" not in decoded:
+        if decoded is None or not {"do_not_disturb", "dnd_start", "dnd_end"} <= decoded.keys():
             # Some feeder firmwares don't implement DND (cmd 0x17/0x18) — log at
             # DEBUG only, since this fires every poll and is not actionable.
             _LOGGER.debug(
@@ -906,8 +908,8 @@ class FeederDevice:
             return None
         result = {
             "enabled": decoded["do_not_disturb"],
-            "start_time": decoded.get("dnd_start", "22:00"),
-            "end_time": decoded.get("dnd_end", "08:00"),
+            "start_time": decoded["dnd_start"],
+            "end_time": decoded["dnd_end"],
         }
         _LOGGER.debug("DND settings: %s", result)
         return result
